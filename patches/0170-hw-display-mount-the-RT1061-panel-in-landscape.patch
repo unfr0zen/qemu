@@ -1,0 +1,61 @@
+From 37abb30c438b8de255d5eabc407c5a34db5bfcdf Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:46:26 -0500
+Subject: [PATCH] hw/display: mount the RT1061 panel in landscape
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep native DBI addressing and MADCTL behavior. Map panel coordinates to
+the mounted display’s 320 by 240 landscape scanout.
+---
+ hw/display/rt1061_dbi.c | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/hw/display/rt1061_dbi.c b/hw/display/rt1061_dbi.c
+index d9bd438..27bbced 100644
+--- a/hw/display/rt1061_dbi.c
++++ b/hw/display/rt1061_dbi.c
+@@ -14,6 +14,8 @@
+ OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Dbi, RT1061_DBI)
+
+-#define LCD_WIDTH 240
+-#define LCD_HEIGHT 320
++#define PANEL_WIDTH 240
++#define PANEL_HEIGHT 320
++#define LCD_WIDTH PANEL_HEIGHT
++#define LCD_HEIGHT PANEL_WIDTH
+ #define SEMC_MCR 0x00
+ #define SEMC_BR7 0x2c
+@@ -54,6 +56,6 @@ static void rt1061_dbi_reset_panel(Rt1061Dbi *s)
+ {
+     s->start[0] = s->start[1] = 0;
+-    s->end[0] = LCD_WIDTH - 1;
+-    s->end[1] = LCD_HEIGHT - 1;
++    s->end[0] = PANEL_WIDTH - 1;
++    s->end[1] = PANEL_HEIGHT - 1;
+     s->pos[0] = s->pos[1] = 0;
+     s->command = 0;
+@@ -104,10 +106,10 @@ static void rt1061_dbi_pixel(Rt1061Dbi *s, uint16_t value)
+         y = s->pos[0];
+     }
+-    if (x < LCD_WIDTH && y < LCD_HEIGHT) {
++    if (x < PANEL_WIDTH && y < PANEL_HEIGHT) {
+         if (s->madctl & BIT(6)) {
+-            x = LCD_WIDTH - 1 - x;
++            x = PANEL_WIDTH - 1 - x;
+         }
+         if (s->madctl & BIT(7)) {
+-            y = LCD_HEIGHT - 1 - y;
++            y = PANEL_HEIGHT - 1 - y;
+         }
+         if (s->madctl & BIT(3)) {
+@@ -117,5 +119,7 @@ static void rt1061_dbi_pixel(Rt1061Dbi *s, uint16_t value)
+             b = red;
+         }
+-        s->pixels[y * LCD_WIDTH + x] = (r << 16) | (g << 8) | b;
++        /* The panel is mounted a quarter turn from its native scan order. */
++        s->pixels[(PANEL_WIDTH - 1 - x) * LCD_WIDTH + y] =
++            (r << 16) | (g << 8) | b;
+         s->dirty = true;
+     }

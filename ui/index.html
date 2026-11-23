@@ -30,7 +30,8 @@
   html, body { margin: 0; }
   /* The wheel over the device turns the ring and over the console scrolls
      it; the page stays put under either. */
-  html:has(#device:not(.rt1061):hover, #term:hover), html.wheel-lock { overflow: hidden; }
+  html:not(:has(body.rt1061)):has(#device:hover, #term:hover),
+  html.wheel-lock { overflow: hidden; }
   body {
     min-height: 100vh;
     background: radial-gradient(ellipse at 30% 15%, #67686d 0%, var(--bg) 45%, var(--bg-2) 100%);
@@ -109,7 +110,8 @@
   body.rt1061 .panels, body.rt1061 #sound, body.rt1061 .hint,
   svg.device.rt1061 #marks, svg.device.rt1061 #button { display: none; }
   svg.device.rt1061 #knob { cursor: default; }
-  svg.device.rt1061 #screenUnavailable { fill: #e4e7e8; }
+  svg.device.rt1061 #screenUnavailable { fill: #fff; }
+  .display-spec { display: none; }
   /* The E's frosted cover scatters the panel's light a little. */
   svg.device.onyx #screenCanvas { filter: blur(.5px); }
   svg.device.onyx #screenUnavailable { fill: #ff6a13; }
@@ -126,6 +128,75 @@
     .panels { flex-wrap: wrap; }
     .panels .panel { flex: 1 1 0; }
     .panels .panel.lines { flex-basis: 100%; }
+  }
+
+  html:has(body.rt1061), body.rt1061 { background: #f4f3ef; }
+  body.rt1061 { color: #242824; font-family: Inter, system-ui, sans-serif; }
+  body.rt1061 main {
+    width: min(100%, 1440px); margin-inline: auto;
+    height: 100svh; min-height: 580px; padding: clamp(22px, 4vw, 56px);
+    display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1.45fr) minmax(310px, 1fr);
+    gap: 24px;
+  }
+  body.rt1061 main > header {
+    grid-column: 1 / -1; align-items: center; gap: 12px;
+    border-bottom: 1px solid #ddded7; padding-bottom: 16px;
+  }
+  body.rt1061 h1 { color: #242824; font-size: clamp(20px, 2.25vw, 30px); letter-spacing: -.045em; }
+  body.rt1061 .state { color: #4c5852; order: -1; }
+  body.rt1061 .state::before { background: #aaa595; }
+  body.rt1061 .state.on::before { background: #368765; box-shadow: none; }
+  body.rt1061 #reset {
+    min-height: 36px; padding: 0 12px; border: 1px solid #cdd1c9;
+    border-radius: 8px; background: #fff; color: #282f2a; font-weight: 600;
+  }
+  body.rt1061 #reset:hover { background: #e9ede7; }
+  body.rt1061 #reset:disabled { opacity: .6; cursor: wait; }
+  body.rt1061 .stage {
+    display: grid; grid-template-rows: minmax(0, 1fr) auto;
+    justify-items: center; border-radius: 24px; overflow: hidden;
+    border: 1px solid #dcddd6;
+    background: radial-gradient(ellipse at 36% 18%, #fff 4%, #eeefea 58%, #dbdfda 100%);
+  }
+  body.rt1061 svg.device {
+    width: min(75%, 410px); height: 100%; max-height: 410px;
+    align-self: center; padding-block: 12px 20px;
+  }
+  body.rt1061 svg.device.off { filter: none; }
+  body.rt1061 .display-spec {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; width: 100%; margin: 0; padding: 13px 20px;
+    background: #fafaf7; border-top: 1px solid #dcddd6;
+    font-size: 12px; font-weight: 600; color: #424943;
+  }
+  body.rt1061 .display-spec span:last-child { color: #606a63; font-variant-numeric: tabular-nums; }
+  body.rt1061 .side { min-width: 0; }
+  body.rt1061 .logs {
+    min-height: 0; background: #212725; border: 1px solid #303b35;
+    border-radius: 16px; box-shadow: 0 10px 25px -20px #313c35;
+  }
+  body.rt1061 .logs .bar {
+    background: #2b3430; border-color: #3e4943; padding: 12px 14px; color: #b7c4bc;
+  }
+  body.rt1061 .logs .bar b { color: #f2f4ef; font-size: 13px; }
+  body.rt1061 .logs .tip { font: 11px ui-monospace, monospace; letter-spacing: .025em; }
+  body.rt1061 #term { position: relative; }
+  body.rt1061 #serialEmpty {
+    position: absolute; inset: 14px auto auto 14px; z-index: 1; pointer-events: none;
+    font: 12px ui-monospace, monospace; color: #acbcb2;
+  }
+  body.rt1061 #term:focus-within #serialEmpty { visibility: hidden; }
+  body.rt1061 #term .xterm-viewport { scrollbar-color: #52635a #212725; scrollbar-width: thin; }
+
+  @media (max-width: 760px) {
+    body.rt1061 main {
+      height: auto; min-height: 100svh; padding: 20px 16px;
+      grid-template: auto minmax(280px, 52svh) minmax(270px, 42svh) / minmax(0, 1fr);
+      gap: 16px;
+    }
+    body.rt1061 main > header { flex-wrap: wrap; padding-bottom: 12px; }
+    body.rt1061 .stage { border-radius: 18px; }
+    body.rt1061 svg.device { width: min(78%, 360px); }
   }
 </style>
 </head>
@@ -231,17 +302,21 @@
         <filter id="badgeShadow" x="-20%" y="-40%" width="140%" height="180%">
           <feDropShadow dx=".4" dy="1" stdDeviation="1" flood-opacity=".22"/>
         </filter>
-        <linearGradient id="charcoalBody" x2="1" y2="1">
-          <stop stop-color="#6e7378"/>
-          <stop offset=".33" stop-color="#383d41"/>
-          <stop offset=".82" stop-color="#23272a"/>
-          <stop offset="1" stop-color="#4f5459"/>
+        <linearGradient id="charcoalBody" x1="0" y1="0" x2=".82" y2="1">
+          <stop stop-color="#737977"/>
+          <stop offset=".22" stop-color="#444947"/>
+          <stop offset=".76" stop-color="#292e2d"/>
+          <stop offset="1" stop-color="#585f5c"/>
         </linearGradient>
-        <linearGradient id="mirrorFace" x1=".12" y1="0" x2=".85" y2="1">
-          <stop stop-color="#c4c5c5"/>
-          <stop offset=".4" stop-color="#a0a1a2"/>
-          <stop offset="1" stop-color="#56595b"/>
+        <linearGradient id="mirrorFace" x1=".1" y1="0" x2=".94" y2="1">
+          <stop stop-color="#dedfdb"/>
+          <stop offset=".42" stop-color="#9b9e9a"/>
+          <stop offset="1" stop-color="#454d4b"/>
         </linearGradient>
+        <radialGradient id="mirrorReflection" cx=".12" cy="0" r=".95">
+          <stop stop-color="#fff" stop-opacity=".28"/>
+          <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+        </radialGradient>
         <clipPath id="screenClip">
           <circle id="screenCircle" cx="170" cy="170" r="112"/>
         </clipPath>
@@ -272,12 +347,16 @@
           <circle cx="170" cy="170" r="150" fill="none" stroke="#bdbeba" stroke-width=".5"/>
         </g>
         <g class="rt1061">
-          <circle cx="170" cy="170" r="166" fill="url(#charcoalBody)"/>
+          <circle cx="170" cy="170" r="166" fill="url(#charcoalBody)"
+                  stroke="#363d39" stroke-width=".75"/>
+          <circle cx="170" cy="170" r="164.5" fill="none"
+                  stroke="#fff" stroke-opacity=".18"/>
           <circle cx="170" cy="170" r="159" fill="url(#mirrorFace)"
-                  stroke="#545a5f" stroke-width="1"/>
-          <path d="M 326 133 A 159 159 0 0 1 326 207"
-                fill="none" stroke="#9ca1a5" stroke-opacity=".52"
-                stroke-width="2" stroke-linecap="round"/>
+                  stroke="#262c29" stroke-width="1.25"/>
+          <circle cx="170" cy="170" r="158" fill="url(#mirrorReflection)"/>
+          <path d="M 329 136 A 163 163 0 0 1 329 204"
+                fill="none" stroke="#b5bbb7" stroke-opacity=".42"
+                stroke-width="1.8" stroke-linecap="round"/>
         </g>
         <g id="marks"></g>
       </g>
@@ -337,6 +416,8 @@
       </g>
     </svg>
 
+    <p class="display-spec"><span>2.7-inch display</span><span>320 × 240</span></p>
+
     <div class="hint">
       <span id="help">Drag the ring or scroll over the device to turn the wheel · arrow keys and Enter/Space when focused<br>
       Hold the face to press the button<br>
@@ -353,7 +434,7 @@
         <b>console</b><span id="logState">connecting…</span>
         <span class="tip">click to type · root / nest</span>
       </div>
-      <div id="term"></div>
+      <div id="term"><span id="serialEmpty" hidden>Waiting for serial output…</span></div>
     </div>
     <div class="panels">
       <div class="panel">
@@ -433,16 +514,6 @@
     const u32 = (o) => ((hdr.charCodeAt(o) << 24) | (hdr.charCodeAt(o + 1) << 16) |
                         (hdr.charCodeAt(o + 2) << 8) | hdr.charCodeAt(o + 3)) >>> 0;
     const width = u32(16), height = u32(20);
-    if (rt1061) {
-      const img = $("screen");
-      img.setAttribute("x", 80);
-      img.setAttribute("y", 50);
-      img.setAttribute("width", 180);
-      img.setAttribute("height", 240);
-      img.removeAttribute("transform");
-      $("screenCanvas").style.objectFit = "contain";
-      return;
-    }
     const panel = width === 480 && height === 640;
     const j49 = width === 320 && height === 320;
     const r = onyx ? 92 : j49 ? 94 : 112;            // the display's radius
@@ -480,14 +551,14 @@
       // behind the E's cover, so the onyx keeps the message up until the
       // LCDIF scans out its 320x320 panel.
       const blank = (onyx && (bitmap.width !== 320 || bitmap.height !== 320)) ||
-                    (rt1061 && (bitmap.width !== 240 || bitmap.height !== 320));
+                    (rt1061 && (bitmap.width !== 320 || bitmap.height !== 240));
       if (blank !== !gotFrame) {
         gotFrame = !blank;
         $("screenUnavailable").style.display = blank ? "" : "none";
         $("screen").style.display = blank ? "none" : "";
       }
       if (blank) { bitmap.close(); return; }
-      placeScreen(e.data);
+      if (!rt1061) placeScreen(e.data);
       const canvas = $("screenCanvas");
       if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
         canvas.width = bitmap.width;          // resizing clears the canvas
@@ -563,10 +634,13 @@
       got = true;
       term.reset();
       replaying = true;
-      term.write(JSON.parse(e.data), () => { replaying = false; });
+      const chunk = JSON.parse(e.data);
+      if (rt1061) $("serialEmpty").hidden = chunk.length !== 0;
+      term.write(chunk, () => { replaying = false; });
     });
     es.addEventListener("console", (e) => {
       if (!got) { got = true; term.reset(); }     // the backlog comes first
+      if (rt1061) $("serialEmpty").hidden = true;
       term.write(JSON.parse(e.data));
     });
     es.addEventListener("error", () => {
@@ -601,7 +675,8 @@
   function render(state) {
     last = state;
     const on = state.linked;
-    $("state").textContent = on ? "running" : "QEMU not running";
+    $("state").textContent = on ? (rt1061 ? "QEMU connected" : "running") :
+                                    (rt1061 ? "QEMU disconnected" : "QEMU not running");
     $("state").classList.toggle("on", on);
     $("device").classList.toggle("off", !on);
     $("banner").hidden = on;
@@ -747,8 +822,8 @@
     document.documentElement.classList.remove("wheel-lock");
   }
   window.addEventListener("wheel", (e) => {
-    if (!$("term").contains(e.target) &&
-        (rt1061 || !$("device").contains(e.target))) return;
+    if (rt1061 || (!$("term").contains(e.target) &&
+                   !$("device").contains(e.target))) return;
     document.documentElement.classList.add("wheel-lock");
     clearTimeout(wheelLockTimer);
     wheelLockTimer = setTimeout(wheelUnlock, 1000);
@@ -808,10 +883,22 @@
     document.body.classList.toggle("rt1061", rt1061);
     $("device").classList.toggle("rt1061", rt1061);
     if (rt1061) {
+      document.querySelector("main").prepend(document.querySelector(".stage > header"));
+      $("title").textContent = cfg.name;
+      $("reset").textContent = "Reset guest";
+      $("reset").title = "Reset the emulated thermostat";
       $("device").removeAttribute("tabindex");
       $("screenCircle").setAttribute("r", 158);
       $("screenPlaceholder").setAttribute("fill", "none");
-      document.querySelector(".logs .tip").textContent = "LPUART1 · click to type";
+      const screen = $("screen");
+      screen.setAttribute("x", 50);
+      screen.setAttribute("y", 80);
+      screen.setAttribute("width", 240);
+      screen.setAttribute("height", 180);
+      screen.removeAttribute("transform");
+      document.querySelector(".logs .bar b").textContent = "Serial console";
+      document.querySelector(".logs .tip").textContent = "LPUART1";
+      term.options.theme = { background: "#212725", foreground: "#e5ede7" };
     }
     if (onyx) {
       $("buttonFace").setAttribute("r", 150);   // the whole lens presses

@@ -145,8 +145,17 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
 
                 self.write(0x402f002c, 0xb0000011)  # SEMC BR7
                 self.write(0x402f0080, 0x61)        # 16-bit DBI
-                for command in (0x11, 0x29, 0x2c):
+                for command, parameters in (
+                    (0x11, ()),                 # exit sleep
+                    (0x29, ()),                 # display on
+                    (0x36, (0x60,)),            # guest landscape orientation
+                    (0x2a, (0, 0, 1, 63)),      # columns 0–319
+                    (0x2b, (0, 0, 0, 239)),     # rows 0–239
+                    (0x2c, ()),                 # write pixels
+                ):
                     self.write(0xb0010000, command, "b")
+                    for value in parameters:
+                        self.write(0xb0000000, value, "b")
 
                 self.write(0x20200000, 0x07e0f800)  # red, green RGB565 pixels
                 tcd5 = 0x400e90a0
@@ -161,11 +170,24 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
                 self.write(0x400e801f, 5, "b")
                 self.assertEqual(self.read(0x400e8024), 0)
 
+                # The last pixel exercises both full-size landscape coordinates.
+                for command, parameters in (
+                    (0x2a, (1, 63, 1, 63)),
+                    (0x2b, (0, 239, 0, 239)),
+                    (0x2c, ()),
+                ):
+                    self.write(0xb0010000, command, "b")
+                    for value in parameters:
+                        self.write(0xb0000000, value, "b")
+                self.write(0xb0000000, 0x001f, "w")
+
                 ppm = root / "lcd.ppm"
                 self.monitor("screendump", filename=str(ppm))
                 header, pixels = ppm.read_bytes().split(b"255\n", 1)
-                self.assertEqual(header, b"P6\n240 320\n")
+                self.assertEqual(header, b"P6\n320 240\n")
+                self.assertEqual(len(pixels), 320 * 240 * 3)
                 self.assertEqual(pixels[:9], bytes.fromhex("ff000000ff00000000"))
+                self.assertEqual(pixels[-3:], bytes.fromhex("0000ff"))
 
     def test_companion_interfaces(self):
         with self.machine("tianma"):

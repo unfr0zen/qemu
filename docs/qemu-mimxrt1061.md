@@ -10,7 +10,7 @@ Thermostat (4th gen) from an external FlexSPI NOR dump. Build QEMU with
 
 Add `--ui` for the browser display and LPUART1 console at
 `http://127.0.0.1:8075`. Run `./run.sh --mimxrt1061 --ui` to preview
-the charcoal housing and 2.7-inch, 240 × 320 portrait display with the
+the charcoal housing and 2.7-inch, 320 × 240 landscape display with the
 CPU held in reset. Add `--panel boe` to select the BOE strap instead of
 Tianma. Direct QEMU launches use `-M mimxrt1061,panel=boe`.
 
