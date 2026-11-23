@@ -88,6 +88,9 @@ jobs:
           name: Onyx hardware and firmware loader
           command: QEMU_SYSTEM_ARM="$PWD/qemu-src/build/qemu-system-arm" python3 -m pytest tests/test_onyx*.py --junitxml=.work/test-results/onyx/junit.xml
       - run:
+          name: RT1061 FlexSPI boot
+          command: QEMU_SYSTEM_ARM="$PWD/qemu-src/build/qemu-system-arm" python3 -m pytest tests/test_mimxrt1061.py --junitxml=.work/test-results/mimxrt1061/junit.xml
+      - run:
           name: GDB protocol on virt and diamond3
           command: QEMU_SYSTEM_ARM="$PWD/qemu-src/build/qemu-system-arm" python3 -m pytest tests/test_gdb*.py --junitxml=.work/test-results/gdb/junit.xml
       - run:

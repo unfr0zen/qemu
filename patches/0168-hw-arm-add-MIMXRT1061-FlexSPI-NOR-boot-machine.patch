@@ -1,0 +1,1524 @@
+From 65616807f654880c654653e50a479792cd0e840b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:57:29 -0500
+Subject: [PATCH] hw/arm: add MIMXRT1061 FlexSPI NOR boot machine
+
+Boot a raw FlexSPI XIP dump using its Cortex-M vector table and model the RT1061 peripherals used by the bootloader and application.
+---
+ MAINTAINERS                |    5 +
+ hw/arm/Kconfig             |    9 +-
+ hw/arm/meson.build         |    1 +
+ hw/arm/mimxrt1061.c        | 1349 ++++++++++++++++++++++++++++++++++++
+ hw/timer/imx_gpt.c         |   31 +-
+ include/hw/timer/imx_gpt.h |    2 +
+ 6 files changed, 1393 insertions(+), 4 deletions(-)
+ create mode 100644 hw/arm/mimxrt1061.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 0370970..0e809a7 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -901,6 +901,11 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/arm/onyx.c
+ 
++Nest Learning Thermostat (4th gen) / i.MX RT1061
++L: qemu-arm@nongnu.org
++S: Orphan
++F: hw/arm/mimxrt1061.c
++
+ MCIMX6UL EVK / i.MX6ul
+ M: Peter Maydell <peter.maydell@linaro.org>
+ R: Jean-Christophe Dubois <jcd@tribudubois.net>
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 05242c2..dab1376 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -84,6 +84,14 @@ config MAX78000FTHR
+     depends on TCG && ARM
+     select MAX78000_SOC
+ 
++config MIMXRT1061
++    bool
++    default y
++    depends on TCG && ARM
++    select ARM_V7M
++    select IMX
++    select UNIMP
++
+ config MPS3R
+     bool
+     default y
+@@ -218,7 +226,6 @@ config ONYX
+     select FSL_IMX6UL
+     select NEST_BOARD
+     select LM3695
+-    select SPINEL_NCP
+ 
+ config J49
+     bool
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index a9ebc58..1f429d1 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -6,6 +6,7 @@ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))
+ arm_common_ss.add(when: 'CONFIG_EMCRAFT_SF2', if_true: files('msf2-som.c'))
+ arm_common_ss.add(when: 'CONFIG_INTEGRATOR', if_true: files('integratorcp.c'))
+ arm_common_ss.add(when: 'CONFIG_MICROBIT', if_true: files('microbit.c'))
++arm_common_ss.add(when: 'CONFIG_MIMXRT1061', if_true: files('mimxrt1061.c'))
+ arm_common_ss.add(when: 'CONFIG_MPS3R', if_true: files('mps3r.c'))
+ arm_common_ss.add(when: 'CONFIG_MUSICPAL', if_true: [files('musicpal.c')])
+ arm_common_ss.add(when: 'CONFIG_NETDUINOPLUS2', if_true: files('netduinoplus2.c'))
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+new file mode 100644
+index 0000000..cab0cc9
+--- /dev/null
++++ b/hw/arm/mimxrt1061.c
+@@ -0,0 +1,1349 @@
++/*
++ * NXP i.MX RT1061 FlexSPI NOR boot machine
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/error-report.h"
++#include "qemu/fifo8.h"
++#include "qemu/guest-random.h"
++#include "qemu/units.h"
++#include "qemu/bswap.h"
++#include "chardev/char-fe.h"
++#include "crypto/cipher.h"
++#include "crypto/hash.h"
++#include "hw/arm/armv7m.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/core/boards.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
++#include "hw/core/qdev-properties.h"
++#include "system/reset.h"
++#include "system/system.h"
++#include "hw/gpio/imx_gpio.h"
++#include "hw/misc/unimp.h"
++#include "hw/timer/imx_gpt.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++
++#define FLEXSPI_MCR0   0x00
++#define FLEXSPI_INTR   0x14
++#define FLEXSPI_IPCR0  0xa0
++#define FLEXSPI_IPCR1  0xa4
++#define FLEXSPI_IPCMD  0xb0
++#define FLEXSPI_IPRXFCR 0xb8
++#define FLEXSPI_IPTXFCR 0xbc
++#define FLEXSPI_STS0   0xe0
++#define FLEXSPI_STS2   0xe8
++#define FLEXSPI_IPRXFSTS 0xf0
++#define FLEXSPI_RFDR   0x100
++#define FLEXSPI_TFDR   0x180
++#define FLEXSPI_LUT    0x200
++#define FLEXSPI_IPCMDDONE BIT(0)
++#define FLEXSPI_IPCMDERR BIT(3)
++#define FLEXSPI_IPRXWA BIT(5)
++#define FLEXSPI_IPTXWE BIT(6)
++#define NOR_WEL       BIT(1)
++#define NOR_QUAD_ENABLE BIT(1)
++#define FLEXSPI_SWRESET BIT(0)
++#define FLEXSPI_SEQIDLE BIT(0)
++#define FLEXSPI_ARBIDLE BIT(1)
++#define FLEXSPI_DLL_LOCK (BIT(0) | BIT(1) | BIT(16) | BIT(17))
++
++#define FLASH_BASE      0x60000000
++#define FLASH_MAX_SIZE  (256 * MiB)
++#define FCB_TAG         0x42464346
++#define FCB_A1_SIZE     0x50
++#define IVT_OFFSET      0x1000
++#define IVT_SIZE        0x20
++
++#define FLEXRAM_BANK_SIZE  (32 * KiB)
++#define FLEXRAM_BANKS      16
++#define FLEXRAM_DEFAULT    0x55affa55
++#define DTCM_BASE          0x20000000
++#define OCRAM_BASE         0x20200000
++#define OCRAM_SIZE         (512 * KiB)
++#define GPR16              0x40
++#define GPR17              0x44
++#define FLEXRAM_BANK_CFG_SEL BIT(2)
++
++#define OCOTP_CTRL_ADDR_MASK 0x3f
++#define OCOTP_CTRL_ERROR     BIT(9)
++#define OCOTP_CTRL_RELOAD    BIT(10)
++#define OCOTP_CTRL_UNLOCK    0x3e770000
++#define OCOTP_TIMING         0x10
++#define OCOTP_DATA           0x20
++#define OCOTP_READ_CTRL      0x30
++#define OCOTP_READ_FUSE_DATA 0x40
++#define OCOTP_SHADOW_BASE    0x400
++#define OCOTP_FUSE_COUNT     64
++#define OCOTP_SHADOW_LOW_END 0x700
++#define OCOTP_SHADOW_GP3     0x880
++#define OCOTP_SHADOW_END     0x900
++#define OCOTP_GP3_WORD       56
++#define OCOTP_SHADOW_STRIDE  16
++
++#define ADC_HS       0x20
++#define ADC_R0       0x24
++#define ADC_CFG      0x44
++#define ADC_GC       0x48
++#define ADC_GS       0x4c
++#define ADC_ADTRG    BIT(13)
++#define ADC_CAL      BIT(7)
++#define ADC_AIEN     BIT(7)
++#define ADC_ADCO     BIT(6)
++#define ADC_DISABLED 0x1f
++
++#define UART_GLOBAL   0x08
++#define UART_STAT     0x14
++#define UART_CTRL     0x18
++#define UART_DATA     0x1c
++#define UART_FIFO     0x28
++#define UART_WATER    0x2c
++#define UART_RESET    BIT(1)
++#define UART_RE       BIT(18)
++#define UART_TE       BIT(19)
++#define UART_RDRF     BIT(21)
++#define UART_TC       BIT(22)
++#define UART_TDRE     BIT(23)
++#define UART_RXFE     BIT(3)
++#define UART_RXFLUSH  BIT(14)
++#define UART_RXEMPTY  BIT(22)
++#define UART_TXEMPTY  BIT(23)
++#define UART_FIFO_DEPTH 4
++
++#define DCP_CTRL             0x00
++#define DCP_STAT             0x10
++#define DCP_CHANNELCTRL      0x20
++#define DCP_KEY              0x60
++#define DCP_KEYDATA          0x70
++#define DCP_CH0CMDPTR        0x100
++#define DCP_CH0SEMA          0x110
++#define DCP_CH0STAT          0x120
++#define DCP_CHANNEL_STRIDE   0x40
++#define DCP_CHANNELS         4
++#define DCP_AES_BLOCK_SIZE   16
++#define DCP_SFTRST           BIT(31)
++#define DCP_CLKGATE          BIT(30)
++#define DCP_INTERRUPT       BIT(0)
++#define DCP_CHAIN           BIT(2)
++#define DCP_ENABLE_CIPHER   BIT(5)
++#define DCP_ENABLE_HASH     BIT(6)
++#define DCP_CIPHER_ENCRYPT  BIT(8)
++#define DCP_OTP_KEY         BIT(10)
++#define DCP_PAYLOAD_KEY     BIT(11)
++#define DCP_HASH_INIT       BIT(12)
++#define DCP_HASH_TERM       BIT(13)
++#define DCP_HASH_SHA256     (2 << 16)
++#define DCP_HASH_SELECT     (0xf << 16)
++#define DCP_ERROR_SETUP     BIT(2)
++#define DCP_ERROR_PACKET    BIT(3)
++#define DCP_ERROR_SRC       BIT(4)
++#define DCP_ERROR_DST       BIT(5)
++
++typedef struct Mimxrt1061DCP {
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QCryptoHash *hash[DCP_CHANNELS];
++    uint8_t keys[4][DCP_AES_BLOCK_SIZE];
++    uint32_t regs[0x200 / 16];
++} Mimxrt1061DCP;
++
++typedef struct Mimxrt1061UART {
++    MemoryRegion iomem;
++    qemu_irq irq;
++    CharFrontend chr;
++    Fifo8 rx;
++    uint32_t regs[0x30 / sizeof(uint32_t)];
++} Mimxrt1061UART;
++
++typedef struct Mimxrt1061ADC {
++    MemoryRegion iomem;
++    qemu_irq irq;
++    uint32_t regs[0x5c / sizeof(uint32_t)];
++} Mimxrt1061ADC;
++
++typedef struct Mimxrt1061MachineState {
++    MachineState parent_obj;
++    ARMv7MState armv7m;
++    Mimxrt1061ADC adc[2];
++    Mimxrt1061UART uart;
++    Mimxrt1061DCP dcp;
++    MemoryRegion flash;
++    MemoryRegion ocram;
++    MemoryRegion flexram;
++    MemoryRegion banks[FLEXRAM_BANKS];
++    MemoryRegion gpr;
++    MemoryRegion flexspi;
++    MemoryRegion analog;
++    MemoryRegion ccm;
++    MemoryRegion dcdc;
++    MemoryRegion ocotp;
++    char *ocotp_file;
++    MemoryRegion trng;
++    uint32_t trng_control;
++    uint32_t entropy[16];
++    bool entropy_valid;
++    uint32_t fuses[OCOTP_FUSE_COUNT];
++    uint32_t fuse_shadows[OCOTP_FUSE_COUNT];
++    uint32_t ocotp_ctrl;
++    uint32_t ocotp_timing;
++    uint32_t ocotp_read_data;
++    uint32_t analog_regs[0x2d0 / sizeof(uint32_t)];
++    uint32_t ccm_regs[0x8c / sizeof(uint32_t)];
++    uint32_t dcdc_regs[4];
++    uint32_t flexspi_regs[0x300 / sizeof(uint32_t)];
++    uint32_t flash_size;
++    unsigned int flexspi_rx_len;
++    unsigned int flexspi_status_write_len;
++    uint8_t nor_status[2];
++    uint8_t flexspi_rx[FLEXSPI_TFDR - FLEXSPI_RFDR];
++    uint32_t gpr_regs[0x100 / sizeof(uint32_t)];
++} Mimxrt1061MachineState;
++
++#define TYPE_MIMXRT1061_CCM "mimxrt1061.ccm"
++#define TYPE_MIMXRT1061_MACHINE MACHINE_TYPE_NAME("mimxrt1061")
++OBJECT_DECLARE_SIMPLE_TYPE(Mimxrt1061MachineState, MIMXRT1061_MACHINE)
++
++static void mimxrt1061_map_flexram(Mimxrt1061MachineState *s)
++{
++    uint32_t config = s->gpr_regs[GPR16 / 4] & FLEXRAM_BANK_CFG_SEL
++                    ? s->gpr_regs[GPR17 / 4] : FLEXRAM_DEFAULT;
++    hwaddr next[] = { 0, OCRAM_BASE + OCRAM_SIZE, DTCM_BASE, 0 };
++
++    memory_region_transaction_begin();
++    for (int i = 0; i < FLEXRAM_BANKS; i++) {
++        unsigned int type = extract32(config, 2 * i, 2);
++
++        if (type) {
++            memory_region_set_address(&s->banks[i], next[type]);
++            next[type] += FLEXRAM_BANK_SIZE;
++        }
++        memory_region_set_enabled(&s->banks[i], type != 0);
++    }
++    memory_region_transaction_commit();
++}
++
++static uint64_t mimxrt1061_gpr_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    return s->gpr_regs[offset / 4];
++}
++
++static void mimxrt1061_gpr_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    s->gpr_regs[offset / 4] = value;
++    if (offset == GPR16 || offset == GPR17) {
++        mimxrt1061_map_flexram(s);
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_gpr_ops = {
++    .read = mimxrt1061_gpr_read,
++    .write = mimxrt1061_gpr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mimxrt1061_flexspi_command(Mimxrt1061MachineState *s)
++{
++    uint32_t config = s->flexspi_regs[FLEXSPI_IPCR1 / 4];
++    unsigned int seq = extract32(config, 16, 4);
++    unsigned int len = extract32(config, 0, 16);
++    uint32_t command = s->flexspi_regs[FLEXSPI_LUT / 4 + seq * 4] & 0xffff;
++    unsigned int instruction = extract32(command, 10, 6);
++    uint32_t addr = s->flexspi_regs[FLEXSPI_IPCR0 / 4];
++    uint32_t *intr = &s->flexspi_regs[FLEXSPI_INTR / 4];
++
++    s->flexspi_rx_len = 0;
++    memset(s->flexspi_rx, 0, sizeof(s->flexspi_rx));
++    /* A mode-only sequence can terminate continuous AHB reads. */
++    if (instruction == 7 && !len) {
++        *intr |= FLEXSPI_IPCMDDONE;
++        return;
++    }
++    if (instruction != 1 || len > sizeof(s->flexspi_rx)) {
++        *intr |= FLEXSPI_IPCMDERR;
++        return;
++    }
++    switch (command & 0xff) {
++    case 0x01: /* Write status register 1, optionally followed by 2. */
++        if (!(s->nor_status[0] & NOR_WEL) ||
++            !len || len > sizeof(s->nor_status)) {
++            *intr |= FLEXSPI_IPCMDERR;
++            return;
++        }
++        s->flexspi_status_write_len = len;
++        *intr |= FLEXSPI_IPTXWE;
++        return;
++    case 0x04: /* Write Disable */
++        s->nor_status[0] &= ~NOR_WEL;
++        break;
++    case 0x05: /* Read status register 1 */
++        memset(s->flexspi_rx, s->nor_status[0], len);
++        break;
++    case 0x06: /* Write Enable */
++        s->nor_status[0] |= NOR_WEL;
++        break;
++    case 0x35: /* Read status register 2 */
++        memset(s->flexspi_rx, s->nor_status[1], len);
++        break;
++    case 0x9f: { /* Read GD25LQ128D JEDEC ID. */
++        static const uint8_t id[] = { 0xc8, 0x60, 0x18 };
++
++        memcpy(s->flexspi_rx, id, MIN(len, sizeof(id)));
++        break;
++    }
++    case 0x03: /* Read array */
++    case 0x0b: /* Fast read */
++    case 0x6b: /* Quad output read */
++    case 0xeb: /* Quad I/O read */
++        if (addr >= s->flash_size || len > s->flash_size - addr) {
++            *intr |= FLEXSPI_IPCMDERR;
++            return;
++        }
++        memcpy(s->flexspi_rx, memory_region_get_ram_ptr(&s->flash) + addr, len);
++        break;
++    default:
++        *intr |= FLEXSPI_IPCMDERR;
++        return;
++    }
++    s->flexspi_rx_len = len;
++    *intr |= FLEXSPI_IPCMDDONE | (len ? FLEXSPI_IPRXWA : 0);
++}
++
++static uint64_t mimxrt1061_flexspi_read(void *opaque, hwaddr offset,
++                                       unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    switch (offset) {
++    case FLEXSPI_STS0:
++        return s->flexspi_status_write_len ? 0 :
++               FLEXSPI_SEQIDLE | FLEXSPI_ARBIDLE;
++    case FLEXSPI_STS2:
++        return FLEXSPI_DLL_LOCK;
++    case FLEXSPI_IPRXFSTS:
++        return DIV_ROUND_UP(s->flexspi_rx_len, 8);
++    case FLEXSPI_RFDR ... FLEXSPI_TFDR - 4:
++        return ldl_le_p(&s->flexspi_rx[offset - FLEXSPI_RFDR]);
++    default:
++        return s->flexspi_regs[offset / 4];
++    }
++}
++
++static void mimxrt1061_flexspi_write(void *opaque, hwaddr offset,
++                                     uint64_t value, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    switch (offset) {
++    case FLEXSPI_MCR0:
++        if (value & FLEXSPI_SWRESET) {
++            s->flexspi_rx_len = 0;
++            s->flexspi_status_write_len = 0;
++            s->flexspi_regs[FLEXSPI_INTR / 4] = 0;
++        }
++        s->flexspi_regs[offset / 4] = value & ~FLEXSPI_SWRESET;
++        break;
++    case FLEXSPI_INTR:
++        s->flexspi_regs[offset / 4] &= ~value;
++        if ((value & FLEXSPI_IPTXWE) && s->flexspi_status_write_len) {
++            uint32_t data = s->flexspi_regs[FLEXSPI_TFDR / 4];
++
++            s->nor_status[0] = data & 0xfc;
++            if (s->flexspi_status_write_len == 2) {
++                s->nor_status[1] = data >> 8;
++            }
++            s->flexspi_status_write_len = 0;
++            s->flexspi_regs[offset / 4] |= FLEXSPI_IPCMDDONE;
++        }
++        if (value & FLEXSPI_IPRXWA) {
++            s->flexspi_rx_len = 0;
++        }
++        break;
++    case FLEXSPI_IPCMD:
++        if (value & BIT(0)) {
++            mimxrt1061_flexspi_command(s);
++        }
++        break;
++    case FLEXSPI_IPRXFCR:
++        if (value & BIT(0)) {
++            s->flexspi_rx_len = 0;
++            s->flexspi_regs[FLEXSPI_INTR / 4] &= ~FLEXSPI_IPRXWA;
++        }
++        s->flexspi_regs[offset / 4] = value & ~BIT(0);
++        break;
++    case FLEXSPI_IPTXFCR:
++        s->flexspi_regs[offset / 4] = value & ~BIT(0);
++        break;
++    case FLEXSPI_STS0:
++    case FLEXSPI_STS2:
++    case FLEXSPI_IPRXFSTS:
++    case FLEXSPI_RFDR ... FLEXSPI_TFDR - 4:
++        break;
++    default:
++        s->flexspi_regs[offset / 4] = value;
++        break;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_flexspi_ops = {
++    .read = mimxrt1061_flexspi_read,
++    .write = mimxrt1061_flexspi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t mimxrt1061_regs_read(void *opaque, hwaddr offset,
++                                     unsigned size)
++{
++    uint32_t *regs = opaque;
++
++    return regs[offset / 4];
++}
++
++static void mimxrt1061_regs_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    uint32_t *regs = opaque;
++
++    regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps mimxrt1061_regs_ops = {
++    .read = mimxrt1061_regs_read,
++    .write = mimxrt1061_regs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* Analog control changes take effect immediately. */
++static uint64_t mimxrt1061_analog_read(void *opaque, hwaddr offset,
++                                       unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    hwaddr reg = offset & ~0xf;
++    uint32_t value = s->analog_regs[reg / 4];
++
++    switch (reg) {
++    /* USB PLL POWER is active high. The other PLLs have POWERDOWN. */
++    case 0x10:
++    case 0x20:
++        return (value & ~BIT(31)) | ((value & BIT(12)) ? BIT(31) : 0);
++    case 0x00:
++    case 0x30:
++    case 0x70:
++    case 0xa0:
++    case 0xe0:
++        return (value & ~BIT(31)) | ((value & BIT(12)) ? 0 : BIT(31));
++    case 0x110: /* REG_1P1 */
++    case 0x120: /* REG_3P0 */
++    case 0x130: /* REG_2P5 */
++        return (value & ~BIT(17)) | ((value & BIT(0)) ? BIT(17) : 0);
++    case 0x150: /* MISC0, crystal oscillator stable */
++        return (value & ~BIT(15)) | ((value & BIT(30)) ? 0 : BIT(15));
++    case 0x270: /* LOWPWR_CTRL, crystal oscillator ready */
++        return (value & ~BIT(16)) |
++               ((s->analog_regs[0x150 / 4] & BIT(30)) ? 0 : BIT(16));
++    default:
++        return value;
++    }
++}
++
++static void mimxrt1061_analog_write(void *opaque, hwaddr offset, uint64_t value,
++                                    unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    uint32_t *reg = &s->analog_regs[(offset & ~0xf) / 4];
++
++    switch (offset & 0xf) {
++    case 0x0:
++        *reg = value;
++        break;
++    case 0x4:
++        *reg |= value;
++        break;
++    case 0x8:
++        *reg &= ~value;
++        break;
++    case 0xc:
++        *reg ^= value;
++        break;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_analog_ops = {
++    .read = mimxrt1061_analog_read,
++    .write = mimxrt1061_analog_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t mimxrt1061_dcdc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    /* STS_DC_OK: the virtual converter has no settling time. */
++    return mimxrt1061_regs_read(opaque, offset, size) |
++           (offset == 0 ? BIT(31) : 0);
++}
++
++static const MemoryRegionOps mimxrt1061_dcdc_ops = {
++    .read = mimxrt1061_dcdc_read,
++    .write = mimxrt1061_regs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static unsigned int mimxrt1061_shadow_offset(unsigned int fuse)
++{
++    /* Bank 7 is exposed separately from the low-bank shadow registers. */
++    if (fuse >= OCOTP_GP3_WORD) {
++        return OCOTP_SHADOW_GP3 + (fuse - OCOTP_GP3_WORD) * OCOTP_SHADOW_STRIDE;
++    }
++    return OCOTP_SHADOW_BASE + fuse * OCOTP_SHADOW_STRIDE;
++}
++
++static void mimxrt1061_load_ocotp(Mimxrt1061MachineState *s)
++{
++    g_autoptr(GError) error = NULL;
++    g_autofree char *data = NULL;
++    size_t len;
++
++    if (!g_file_get_contents(s->ocotp_file, &data, &len, &error)) {
++        error_report("Cannot read OCOTP shadow dump '%s': %s",
++                     s->ocotp_file, error->message);
++        exit(EXIT_FAILURE);
++    }
++    if (len != OCOTP_SHADOW_END - OCOTP_SHADOW_BASE) {
++        error_report("OCOTP shadow dump must be 0x%x bytes",
++                     OCOTP_SHADOW_END - OCOTP_SHADOW_BASE);
++        exit(EXIT_FAILURE);
++    }
++
++    for (int i = 0; i < OCOTP_FUSE_COUNT; i++) {
++        unsigned int offset = mimxrt1061_shadow_offset(i);
++
++        if (offset < OCOTP_SHADOW_LOW_END || offset >= OCOTP_SHADOW_GP3) {
++            s->fuses[i] = ldl_le_p(data + (offset - OCOTP_SHADOW_BASE));
++        }
++    }
++}
++
++static uint64_t mimxrt1061_ocotp_read(void *opaque, hwaddr offset,
++                                      unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    switch (offset) {
++    case 0x0:
++        return s->ocotp_ctrl;
++    case OCOTP_TIMING:
++        return s->ocotp_timing;
++    case OCOTP_READ_FUSE_DATA:
++        return s->ocotp_read_data;
++    default:
++        if (offset & (OCOTP_SHADOW_STRIDE - 1)) {
++            return 0;
++        }
++        if (offset >= OCOTP_SHADOW_BASE && offset < OCOTP_SHADOW_LOW_END) {
++            return s->fuse_shadows[(offset - OCOTP_SHADOW_BASE) /
++                                   OCOTP_SHADOW_STRIDE];
++        }
++        if (offset >= OCOTP_SHADOW_GP3) {
++            return s->fuse_shadows[OCOTP_GP3_WORD +
++                                   (offset - OCOTP_SHADOW_GP3) /
++                                   OCOTP_SHADOW_STRIDE];
++        }
++        return 0;
++    }
++}
++
++/* Virtual OTP retains bits programmed by the guest across resets. */
++static void mimxrt1061_ocotp_write(void *opaque, hwaddr offset, uint64_t value,
++                                   unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    unsigned int addr = s->ocotp_ctrl & OCOTP_CTRL_ADDR_MASK;
++
++    switch (offset) {
++    case 0x0:
++        s->ocotp_ctrl = (s->ocotp_ctrl & OCOTP_CTRL_ERROR) |
++                       (value & (0xffff0000 | OCOTP_CTRL_ADDR_MASK));
++        break;
++    case 0x4:
++        s->ocotp_ctrl |= value & (0xffff0000 | OCOTP_CTRL_ADDR_MASK);
++        if (value & OCOTP_CTRL_RELOAD) {
++            memcpy(s->fuse_shadows, s->fuses, sizeof(s->fuses));
++        }
++        break;
++    case 0x8:
++        s->ocotp_ctrl &= ~(value & (0xffff0000 | OCOTP_CTRL_ADDR_MASK |
++                                   OCOTP_CTRL_ERROR));
++        break;
++    case OCOTP_TIMING:
++        s->ocotp_timing = value;
++        break;
++    case OCOTP_DATA:
++        if ((s->ocotp_ctrl & 0xffff0000) == OCOTP_CTRL_UNLOCK) {
++            s->fuses[addr] |= value;
++            s->ocotp_ctrl &= 0xffff;
++        } else {
++            s->ocotp_ctrl |= OCOTP_CTRL_ERROR;
++        }
++        break;
++    case OCOTP_READ_CTRL:
++        if (value & BIT(0)) {
++            s->ocotp_read_data = s->fuses[addr];
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_ocotp_ops = {
++    .read = mimxrt1061_ocotp_read,
++    .write = mimxrt1061_ocotp_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mimxrt1061_adc_update_irq(Mimxrt1061ADC *adc)
++{
++    uint32_t ready = adc->regs[ADC_HS / 4];
++    uint32_t enabled = 0;
++
++    for (int i = 0; i < 8; i++) {
++        if (adc->regs[i] & ADC_AIEN) {
++            enabled |= BIT(i);
++        }
++    }
++    qemu_set_irq(adc->irq, (ready & enabled) != 0);
++}
++
++static uint64_t mimxrt1061_adc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061ADC *adc = opaque;
++
++    if (offset >= ADC_R0 && offset < ADC_CFG &&
++        !(adc->regs[ADC_GC / 4] & ADC_ADCO)) {
++        adc->regs[ADC_HS / 4] &= ~BIT((offset - ADC_R0) / 4);
++        mimxrt1061_adc_update_irq(adc);
++    }
++    return adc->regs[offset / 4];
++}
++
++static void mimxrt1061_adc_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    Mimxrt1061ADC *adc = opaque;
++    unsigned int reg = offset / 4;
++
++    if (offset < ADC_HS) {
++        unsigned int channel = extract32(value, 0, 5);
++
++        adc->regs[reg] = value;
++        adc->regs[ADC_HS / 4] &= ~BIT(reg);
++        if (channel != ADC_DISABLED && !(adc->regs[ADC_CFG / 4] & ADC_ADTRG)) {
++            /* External analog inputs are held at ground. */
++            adc->regs[(ADC_R0 / 4) + reg] = 0;
++            adc->regs[ADC_HS / 4] |= BIT(reg);
++        }
++        mimxrt1061_adc_update_irq(adc);
++    } else if (offset == ADC_GC) {
++        adc->regs[reg] = value & ~ADC_CAL;
++    } else if (offset == ADC_GS) {
++        adc->regs[reg] &= ~value;
++    } else if (offset >= ADC_CFG) {
++        adc->regs[reg] = value;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_adc_ops = {
++    .read = mimxrt1061_adc_read,
++    .write = mimxrt1061_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint32_t mimxrt1061_uart_status(Mimxrt1061UART *s)
++{
++    unsigned int count = fifo8_num_used(&s->rx);
++    unsigned int watermark = extract32(s->regs[UART_WATER / 4], 16, 2);
++
++    return UART_TC | UART_TDRE | (count > watermark ? UART_RDRF : 0);
++}
++
++static void mimxrt1061_uart_update_irq(Mimxrt1061UART *s)
++{
++    /* The 3 status flags and their interrupt enables use the same bits. */
++    qemu_set_irq(s->irq, mimxrt1061_uart_status(s) & s->regs[UART_CTRL / 4]);
++}
++
++static int mimxrt1061_uart_can_receive(void *opaque)
++{
++    Mimxrt1061UART *s = opaque;
++    int depth = (s->regs[UART_FIFO / 4] & UART_RXFE) ? UART_FIFO_DEPTH : 1;
++
++    if (!(s->regs[UART_CTRL / 4] & UART_RE)) {
++        return 0;
++    }
++    return MAX(depth - (int)fifo8_num_used(&s->rx), 0);
++}
++
++static void mimxrt1061_uart_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Mimxrt1061UART *s = opaque;
++
++    fifo8_push_all(&s->rx, buf, size);
++    mimxrt1061_uart_update_irq(s);
++}
++
++static void mimxrt1061_uart_reset(Mimxrt1061UART *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    fifo8_reset(&s->rx);
++    mimxrt1061_uart_update_irq(s);
++}
++
++static uint64_t mimxrt1061_uart_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061UART *s = opaque;
++    unsigned int count = fifo8_num_used(&s->rx);
++    uint32_t value = s->regs[offset / 4];
++
++    switch (offset) {
++    case UART_STAT:
++        return value | mimxrt1061_uart_status(s);
++    case UART_DATA:
++        if (!count) {
++            return BIT(12); /* DATA.RXEMPT */
++        }
++        value = fifo8_pop(&s->rx);
++        mimxrt1061_uart_update_irq(s);
++        qemu_chr_fe_accept_input(&s->chr);
++        return value;
++    case UART_FIFO:
++        return value | 0x11 | UART_TXEMPTY | (count ? 0 : UART_RXEMPTY);
++    case UART_WATER:
++        return value | (count << 24);
++    default:
++        return value;
++    }
++}
++
++static void mimxrt1061_uart_write(void *opaque, hwaddr offset, uint64_t value,
++                                  unsigned size)
++{
++    Mimxrt1061UART *s = opaque;
++    uint32_t *reg = &s->regs[offset / 4];
++    uint8_t byte = value;
++
++    switch (offset) {
++    case UART_GLOBAL:
++        if (value & UART_RESET) {
++            mimxrt1061_uart_reset(s);
++        }
++        *reg = value & UART_RESET;
++        break;
++    case UART_STAT:
++        *reg = value & 0x3e000000; /* Writable configuration bits. */
++        break;
++    case UART_DATA:
++        if (s->regs[UART_CTRL / 4] & UART_TE) {
++            qemu_chr_fe_write_all(&s->chr, &byte, 1);
++        }
++        break;
++    case UART_FIFO:
++        if (value & UART_RXFLUSH) {
++            fifo8_reset(&s->rx);
++        }
++        *reg = value & (UART_RXFE | BIT(7) | 0x1f00);
++        qemu_chr_fe_accept_input(&s->chr);
++        break;
++    case UART_WATER:
++        *reg = value & 0x00030003;
++        break;
++    case 0x00: /* VERID */
++    case 0x04: /* PARAM */
++        break;
++    default:
++        *reg = value;
++        break;
++    }
++    mimxrt1061_uart_update_irq(s);
++    if (offset == UART_CTRL) {
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_uart_ops = {
++    .read = mimxrt1061_uart_read,
++    .write = mimxrt1061_uart_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mimxrt1061_dcp_reset(Mimxrt1061DCP *s)
++{
++    for (int i = 0; i < DCP_CHANNELS; i++) {
++        g_clear_pointer(&s->hash[i], qcrypto_hash_free);
++    }
++    memset(s->keys, 0, sizeof(s->keys));
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[DCP_CTRL / 16] = DCP_SFTRST | DCP_CLKGATE;
++    qemu_irq_lower(s->irq);
++}
++
++static unsigned int mimxrt1061_dcp_hash(QCryptoHash **ctx, uint32_t ctrl,
++                                      hwaddr src, uint32_t length, hwaddr dst)
++{
++    const MemTxAttrs attrs = { .memory = true };
++    uint8_t buffer[4096];
++
++    if (ctrl & DCP_HASH_INIT) {
++        g_clear_pointer(ctx, qcrypto_hash_free);
++        *ctx = qcrypto_hash_new(QCRYPTO_HASH_ALGO_SHA256, NULL);
++    }
++    if (!*ctx || src + length > (1ULL << 32)) {
++        return DCP_ERROR_SETUP;
++    }
++    while (length) {
++        size_t size = MIN(length, sizeof(buffer));
++
++        if (dma_memory_read(&address_space_memory, src, buffer, size, attrs) ||
++            qcrypto_hash_update(*ctx, buffer, size, NULL) < 0) {
++            g_clear_pointer(ctx, qcrypto_hash_free);
++            return DCP_ERROR_SRC;
++        }
++        src += size;
++        length -= size;
++    }
++    if (ctrl & DCP_HASH_TERM) {
++        g_autofree uint8_t *hash = NULL;
++        size_t hash_len = 0;
++        uint8_t result[QCRYPTO_HASH_DIGEST_LEN_SHA256];
++        int ret = qcrypto_hash_finalize_bytes(*ctx, &hash, &hash_len, NULL);
++
++        g_clear_pointer(ctx, qcrypto_hash_free);
++        if (ret < 0 || hash_len != sizeof(result)) {
++            return DCP_ERROR_SETUP;
++        }
++        /* DCP emits the digest in reverse byte order. */
++        for (int i = 0; i < sizeof(result); i++) {
++            result[i] = hash[sizeof(result) - 1 - i];
++        }
++        if (dma_memory_write(&address_space_memory, dst, result, sizeof(result),
++                             attrs)) {
++            return DCP_ERROR_DST;
++        }
++    }
++    return 0;
++}
++
++static unsigned int mimxrt1061_dcp_cipher(Mimxrt1061DCP *s, uint32_t ctrl,
++                                        uint32_t config, hwaddr src,
++                                        hwaddr dst, uint32_t length)
++{
++    const MemTxAttrs attrs = { .memory = true };
++    unsigned int key = extract32(config, 8, 8);
++    g_autoptr(QCryptoCipher) cipher = NULL;
++    uint8_t input[4096], result[sizeof(input)];
++
++    if ((config & 0xff) || (ctrl & (DCP_OTP_KEY | DCP_PAYLOAD_KEY)) ||
++        key >= ARRAY_SIZE(s->keys) || length % DCP_AES_BLOCK_SIZE ||
++        src + length > (1ULL << 32) || dst + length > (1ULL << 32)) {
++        return DCP_ERROR_SETUP;
++    }
++    cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
++                                QCRYPTO_CIPHER_MODE_ECB, s->keys[key],
++                                sizeof(s->keys[key]), NULL);
++    if (!cipher) {
++        return DCP_ERROR_SETUP;
++    }
++    while (length) {
++        size_t size = MIN(length, sizeof(input));
++        int ret;
++
++        if (dma_memory_read(&address_space_memory, src, input, size, attrs)) {
++            return DCP_ERROR_SRC;
++        }
++        ret = ctrl & DCP_CIPHER_ENCRYPT
++              ? qcrypto_cipher_encrypt(cipher, input, result, size, NULL)
++              : qcrypto_cipher_decrypt(cipher, input, result, size, NULL);
++        if (ret < 0) {
++            return DCP_ERROR_SETUP;
++        }
++        if (dma_memory_write(&address_space_memory, dst, result, size, attrs)) {
++            return DCP_ERROR_DST;
++        }
++        src += size;
++        dst += size;
++        length -= size;
++    }
++    return 0;
++}
++
++static void mimxrt1061_dcp_run(Mimxrt1061DCP *s, unsigned int channel)
++{
++    const MemTxAttrs attrs = { .memory = true };
++    unsigned int offset = channel * DCP_CHANNEL_STRIDE;
++    uint32_t addr = s->regs[(DCP_CH0CMDPTR + offset) / 16];
++    uint32_t packet[8];
++    uint32_t ctrl = DCP_INTERRUPT;
++    uint32_t status;
++
++    if (dma_memory_read(&address_space_memory, addr, packet, sizeof(packet),
++                        attrs)) {
++        status = DCP_ERROR_PACKET;
++    } else {
++        uint32_t config = le32_to_cpu(packet[2]);
++
++        ctrl = le32_to_cpu(packet[1]);
++        switch (ctrl & (DCP_ENABLE_HASH | DCP_ENABLE_CIPHER | DCP_CHAIN)) {
++        case DCP_ENABLE_HASH:
++            if ((config & DCP_HASH_SELECT) != DCP_HASH_SHA256) {
++                status = DCP_ERROR_SETUP;
++                break;
++            }
++            status = mimxrt1061_dcp_hash(&s->hash[channel], ctrl,
++                                       le32_to_cpu(packet[3]),
++                                       le32_to_cpu(packet[5]),
++                                       le32_to_cpu(packet[6]));
++            break;
++        case DCP_ENABLE_CIPHER:
++            status = mimxrt1061_dcp_cipher(s, ctrl, config,
++                                           le32_to_cpu(packet[3]),
++                                           le32_to_cpu(packet[4]),
++                                           le32_to_cpu(packet[5]));
++            break;
++        default:
++            status = DCP_ERROR_SETUP;
++            break;
++        }
++        packet[7] = cpu_to_le32(status ? status : BIT(0));
++        if (dma_memory_write(&address_space_memory, (hwaddr)addr + 28,
++                             &packet[7], sizeof(packet[7]), attrs)) {
++            status = DCP_ERROR_PACKET;
++        }
++    }
++
++    s->regs[(DCP_CH0STAT + offset) / 16] = status;
++    if ((ctrl & DCP_INTERRUPT) || status) {
++        s->regs[DCP_STAT / 16] |= BIT(channel);
++    }
++}
++
++static uint64_t mimxrt1061_dcp_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061DCP *s = opaque;
++
++    return s->regs[offset / 16];
++}
++
++static void mimxrt1061_dcp_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    Mimxrt1061DCP *s = opaque;
++    uint32_t *reg = &s->regs[offset / 16];
++
++    if (offset >= DCP_CH0SEMA &&
++        (offset - DCP_CH0SEMA) % DCP_CHANNEL_STRIDE == 0) {
++        unsigned int channel = (offset - DCP_CH0SEMA) / DCP_CHANNEL_STRIDE;
++
++        if ((value & 0xff) && (s->regs[DCP_CHANNELCTRL / 16] & BIT(channel)) &&
++            !(s->regs[DCP_CTRL / 16] & (DCP_SFTRST | DCP_CLKGATE))) {
++            mimxrt1061_dcp_run(s, channel);
++        }
++    } else if (offset == DCP_KEYDATA) {
++        uint32_t key = s->regs[DCP_KEY / 16];
++        unsigned int index = extract32(key, 4, 2);
++        unsigned int word = extract32(key, 0, 2);
++
++        stl_le_p(&s->keys[index][word * 4], value);
++        s->regs[DCP_KEY / 16] = deposit32(key, 0, 2, (word + 1) % 4);
++    } else {
++        switch (offset & 0xf) {
++        case 0x0:
++            *reg = value;
++            break;
++        case 0x4:
++            *reg |= value;
++            break;
++        case 0x8:
++            *reg &= ~value;
++            break;
++        case 0xc:
++            *reg ^= value;
++            break;
++        }
++        if (offset / 16 == DCP_CTRL / 16 && (*reg & DCP_SFTRST)) {
++            mimxrt1061_dcp_reset(s);
++        }
++    }
++    qemu_set_irq(s->irq, (s->regs[DCP_STAT / 16] & s->regs[DCP_CTRL / 16] &
++                         0xf) != 0);
++}
++
++static const MemoryRegionOps mimxrt1061_dcp_ops = {
++    .read = mimxrt1061_dcp_read,
++    .write = mimxrt1061_dcp_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++#define TRNG_MCTL       0x00
++#define TRNG_ENT0       0x40
++#define TRNG_ENT15      0x7c
++#define TRNG_ENT_VALID  BIT(10)
++#define TRNG_STOP_OK    BIT(13)
++#define TRNG_PROGRAM    BIT(16)
++
++static uint64_t mimxrt1061_trng_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    uint32_t result;
++
++    if (offset == TRNG_MCTL) {
++        return s->trng_control | ((s->trng_control & TRNG_PROGRAM)
++                                 ? TRNG_STOP_OK : TRNG_ENT_VALID);
++    }
++    if (offset < TRNG_ENT0 || offset > TRNG_ENT15 ||
++        (s->trng_control & TRNG_PROGRAM)) {
++        return 0;
++    }
++    if (!s->entropy_valid) {
++        qemu_guest_getrandom_nofail(s->entropy, sizeof(s->entropy));
++        s->entropy_valid = true;
++    }
++    result = s->entropy[(offset - TRNG_ENT0) / 4];
++    if (offset == TRNG_ENT15) {
++        s->entropy_valid = false;
++    }
++    return result;
++}
++
++static void mimxrt1061_trng_write(void *opaque, hwaddr offset, uint64_t value,
++                                  unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    if (offset == TRNG_MCTL) {
++        s->trng_control = value & (TRNG_PROGRAM | 0x0f);
++        s->entropy_valid = false;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_trng_ops = {
++    .read = mimxrt1061_trng_read,
++    .write = mimxrt1061_trng_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mimxrt1061_reset(void *opaque)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    mimxrt1061_uart_reset(&s->uart);
++    mimxrt1061_dcp_reset(&s->dcp);
++    s->trng_control = TRNG_PROGRAM;
++    s->entropy_valid = false;
++    s->ocotp_ctrl = 0;
++    s->ocotp_timing = 0;
++    s->ocotp_read_data = 0;
++    memcpy(s->fuse_shadows, s->fuses, sizeof(s->fuses));
++    memset(s->analog_regs, 0, sizeof(s->analog_regs));
++    memset(s->ccm_regs, 0, sizeof(s->ccm_regs));
++    memset(s->dcdc_regs, 0, sizeof(s->dcdc_regs));
++    s->flexspi_rx_len = 0;
++    s->flexspi_status_write_len = 0;
++    s->nor_status[0] &= ~NOR_WEL;
++    memset(s->flexspi_rx, 0, sizeof(s->flexspi_rx));
++    memset(s->flexspi_regs, 0, sizeof(s->flexspi_regs));
++    memset(s->gpr_regs, 0, sizeof(s->gpr_regs));
++    s->gpr_regs[GPR16 / 4] = BIT(0) | BIT(1);
++    s->gpr_regs[GPR17 / 4] = FLEXRAM_DEFAULT;
++    for (int i = 0; i < ARRAY_SIZE(s->adc); i++) {
++        Mimxrt1061ADC *adc = &s->adc[i];
++
++        memset(adc->regs, 0, sizeof(adc->regs));
++        for (int j = 0; j < 8; j++) {
++            adc->regs[j] = ADC_DISABLED;
++        }
++        qemu_irq_lower(adc->irq);
++    }
++    mimxrt1061_map_flexram(s);
++}
++
++static uint32_t mimxrt1061_load_flash(Mimxrt1061MachineState *s,
++                                      const char *file)
++{
++    g_autoptr(GError) error = NULL;
++    g_autoptr(GMappedFile) image = g_mapped_file_new(file, false, &error);
++    const uint8_t *data;
++    size_t len;
++    uint32_t flash_size, vector, vector_offset, sp, pc;
++    uint8_t *flash;
++
++    if (!image) {
++        error_report("Cannot open FlexSPI NOR image '%s': %s", file,
++                     error->message);
++        exit(EXIT_FAILURE);
++    }
++    data = (const uint8_t *)g_mapped_file_get_contents(image);
++    len = g_mapped_file_get_length(image);
++    if (len < IVT_OFFSET + IVT_SIZE || ldl_le_p(data) != FCB_TAG) {
++        error_report("Missing FlexSPI configuration block in '%s'", file);
++        exit(EXIT_FAILURE);
++    }
++
++    flash_size = ldl_le_p(data + FCB_A1_SIZE);
++    if (flash_size < IVT_OFFSET + IVT_SIZE || flash_size > FLASH_MAX_SIZE) {
++        error_report("Invalid FlexSPI NOR capacity in '%s': 0x%x", file,
++                     flash_size);
++        exit(EXIT_FAILURE);
++    }
++    /* Programmers can append metadata beyond the physical chip capacity. */
++    len = MIN(len, flash_size);
++
++    vector = ldl_le_p(data + IVT_OFFSET + 4);
++    if ((ldl_le_p(data + IVT_OFFSET) & 0xf0ffffff) != 0x402000d1 ||
++        ldl_le_p(data + IVT_OFFSET + 20) != FLASH_BASE + IVT_OFFSET ||
++        ldl_le_p(data + IVT_OFFSET + 12) != 0 ||
++        !QEMU_IS_ALIGNED(vector, 128) || vector < FLASH_BASE ||
++        vector - FLASH_BASE > len - 8) {
++        error_report("Invalid or unsupported FlexSPI XIP IVT in '%s'", file);
++        exit(EXIT_FAILURE);
++    }
++    vector_offset = vector - FLASH_BASE;
++    sp = ldl_le_p(data + vector_offset);
++    pc = ldl_le_p(data + vector_offset + 4);
++    if (!QEMU_IS_ALIGNED(sp, 4) || !sp || !(pc & 1) || pc < FLASH_BASE ||
++        (pc & ~1u) - FLASH_BASE > len - 2) {
++        error_report("Invalid Cortex-M reset vectors in '%s'", file);
++        exit(EXIT_FAILURE);
++    }
++
++    memory_region_init_rom(&s->flash, NULL, "mimxrt1061.flexspi-nor",
++                           flash_size, &error_fatal);
++    flash = memory_region_get_ram_ptr(&s->flash);
++    memcpy(flash, data, len);
++    memset(flash + len, 0xff, flash_size - len);
++    memory_region_add_subregion(get_system_memory(), FLASH_BASE, &s->flash);
++    s->flash_size = flash_size;
++    s->nor_status[1] = NOR_QUAD_ENABLE;
++    return vector;
++}
++
++static uint32_t mimxrt1061_clock_frequency(IMXCCMState *s, IMXClk clock)
++{
++    /*
++     * The oscillator and RTC crystal have fixed rates. Use nominal IPG
++     * rates for the timer inputs sourced from the peripheral clock tree.
++     */
++    switch (clock) {
++    case CLK_IPG:
++    case CLK_IPG_HIGH:
++        return 150000000;
++    case CLK_HIGH:
++        return 24000000;
++    case CLK_32k:
++        return CKIL_FREQ;
++    default:
++        return 0;
++    }
++}
++
++static void mimxrt1061_ccm_class_init(ObjectClass *klass, const void *data)
++{
++    IMX_CCM_CLASS(klass)->get_clock_frequency = mimxrt1061_clock_frequency;
++}
++
++static const TypeInfo mimxrt1061_ccm_type = {
++    .name = TYPE_MIMXRT1061_CCM,
++    .parent = TYPE_IMX_CCM,
++    .class_init = mimxrt1061_ccm_class_init,
++};
++
++static void mimxrt1061_init(MachineState *machine)
++{
++    Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(machine);
++    MemoryRegion *memory = get_system_memory();
++    DeviceState *armv7m, *ccm;
++    Clock *cpuclk;
++    uint32_t vector = 0;
++
++    memory_region_init_ram(&s->ocram, NULL, "mimxrt1061.ocram",
++                           OCRAM_SIZE, &error_fatal);
++    memory_region_add_subregion(memory, OCRAM_BASE, &s->ocram);
++
++    memory_region_init_ram(&s->flexram, NULL, "mimxrt1061.flexram",
++                           FLEXRAM_BANKS * FLEXRAM_BANK_SIZE, &error_fatal);
++    for (int i = 0; i < FLEXRAM_BANKS; i++) {
++        g_autofree char *name = g_strdup_printf("flexram-bank%d", i);
++
++        memory_region_init_alias(&s->banks[i], OBJECT(s), name, &s->flexram,
++                                 i * FLEXRAM_BANK_SIZE, FLEXRAM_BANK_SIZE);
++        memory_region_set_enabled(&s->banks[i], false);
++        memory_region_add_subregion_overlap(memory, 0, &s->banks[i], 0);
++    }
++    mimxrt1061_map_flexram(s);
++
++    memory_region_init_io(&s->gpr, OBJECT(s), &mimxrt1061_gpr_ops, s,
++                          "mimxrt1061.iomuxc-gpr", sizeof(s->gpr_regs));
++    memory_region_add_subregion(memory, 0x400ac000, &s->gpr);
++    memory_region_init_io(&s->flexspi, OBJECT(s), &mimxrt1061_flexspi_ops, s,
++                          "mimxrt1061.flexspi", sizeof(s->flexspi_regs));
++    memory_region_add_subregion(memory, 0x402a8000, &s->flexspi);
++    memory_region_init_io(&s->ccm, OBJECT(s), &mimxrt1061_regs_ops,
++                          s->ccm_regs, "mimxrt1061.ccm", sizeof(s->ccm_regs));
++    memory_region_add_subregion(memory, 0x400fc000, &s->ccm);
++    memory_region_init_io(&s->analog, OBJECT(s), &mimxrt1061_analog_ops, s,
++                          "mimxrt1061.analog", sizeof(s->analog_regs));
++    memory_region_add_subregion(memory, 0x400d8000, &s->analog);
++    memory_region_init_io(&s->dcdc, OBJECT(s), &mimxrt1061_dcdc_ops,
++                          s->dcdc_regs, "mimxrt1061.dcdc",
++                          sizeof(s->dcdc_regs));
++    memory_region_add_subregion(memory, 0x40080000, &s->dcdc);
++    if (s->ocotp_file) {
++        mimxrt1061_load_ocotp(s);
++    }
++    memory_region_init_io(&s->ocotp, OBJECT(s), &mimxrt1061_ocotp_ops, s,
++                          "mimxrt1061.ocotp", OCOTP_SHADOW_END);
++    memory_region_add_subregion(memory, 0x401f4000, &s->ocotp);
++    memory_region_init_io(&s->trng, OBJECT(s), &mimxrt1061_trng_ops, s,
++                          "mimxrt1061.trng", 0xf8);
++    memory_region_add_subregion(memory, 0x400cc000, &s->trng);
++    create_unimplemented_device("mimxrt1061.peripherals", 0x40000000,
++                                64 * MiB);
++
++    if (machine->kernel_filename) {
++        vector = mimxrt1061_load_flash(s, machine->kernel_filename);
++    }
++
++    cpuclk = clock_new(OBJECT(s), "cpuclk");
++    clock_set_hz(cpuclk, 600000000);
++    object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
++    armv7m = DEVICE(&s->armv7m);
++    qdev_prop_set_string(armv7m, "cpu-type", machine->cpu_type);
++    qdev_prop_set_uint32(armv7m, "num-irq", 160);
++    qdev_prop_set_uint32(armv7m, "num-prio-bits", 4);
++    qdev_prop_set_uint32(armv7m, "mpu-ns-regions", 16);
++    qdev_prop_set_uint32(armv7m, "init-nsvtor", vector);
++    qdev_prop_set_bit(armv7m, "start-powered-off", !vector);
++    qdev_connect_clock_in(armv7m, "cpuclk", cpuclk);
++    object_property_set_link(OBJECT(armv7m), "memory", OBJECT(memory),
++                             &error_abort);
++    sysbus_realize(SYS_BUS_DEVICE(armv7m), &error_fatal);
++    s->uart.irq = qdev_get_gpio_in(armv7m, 20);
++    fifo8_create(&s->uart.rx, UART_FIFO_DEPTH);
++    qemu_chr_fe_init(&s->uart.chr, serial_hd(0), &error_fatal);
++    qemu_chr_fe_set_handlers(&s->uart.chr, mimxrt1061_uart_can_receive,
++                             mimxrt1061_uart_receive, NULL, NULL, &s->uart,
++                             NULL, true);
++    memory_region_init_io(&s->uart.iomem, OBJECT(s), &mimxrt1061_uart_ops,
++                          &s->uart, "mimxrt1061.lpuart1", sizeof(s->uart.regs));
++    memory_region_add_subregion(memory, 0x40184000, &s->uart.iomem);
++
++    s->dcp.irq = qdev_get_gpio_in(armv7m, 50);
++    memory_region_init_io(&s->dcp.iomem, OBJECT(s), &mimxrt1061_dcp_ops,
++                          &s->dcp, "mimxrt1061.dcp", sizeof(s->dcp.regs) * 4);
++    memory_region_add_subregion(memory, 0x402fc000, &s->dcp.iomem);
++
++    qemu_register_reset(mimxrt1061_reset, s);
++    armv7m_load_kernel(s->armv7m.cpu, NULL, 0, 0);
++
++    for (int i = 0; i < ARRAY_SIZE(s->adc); i++) {
++        Mimxrt1061ADC *adc = &s->adc[i];
++
++        adc->irq = qdev_get_gpio_in(armv7m, 67 + i);
++        memory_region_init_io(&adc->iomem, OBJECT(s), &mimxrt1061_adc_ops,
++                              adc, "mimxrt1061.adc", sizeof(adc->regs));
++        memory_region_add_subregion(memory, 0x400c4000 + i * 0x4000,
++                                    &adc->iomem);
++    }
++
++    for (int i = 0; i < 5; i++) {
++        static const hwaddr bases[] = {
++            0x401b8000, 0x401bc000, 0x401c0000, 0x401c4000, 0x400c0000,
++        };
++        DeviceState *gpio = qdev_new(TYPE_IMX_GPIO);
++        SysBusDevice *dev = SYS_BUS_DEVICE(gpio);
++
++        sysbus_realize_and_unref(dev, &error_fatal);
++        sysbus_mmio_map(dev, 0, bases[i]);
++        sysbus_connect_irq(dev, 0, qdev_get_gpio_in(armv7m, 80 + i * 2));
++        sysbus_connect_irq(dev, 1, qdev_get_gpio_in(armv7m, 81 + i * 2));
++    }
++
++    ccm = qdev_new(TYPE_MIMXRT1061_CCM);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(ccm), &error_fatal);
++    for (int i = 0; i < 2; i++) {
++        DeviceState *gpt = qdev_new(TYPE_IMXRT1061_GPT);
++        SysBusDevice *dev = SYS_BUS_DEVICE(gpt);
++
++        IMX_GPT(gpt)->ccm = IMX_CCM(ccm);
++        sysbus_realize_and_unref(dev, &error_fatal);
++        sysbus_mmio_map(dev, 0, 0x401ec000 + i * 0x4000);
++        sysbus_connect_irq(dev, 0, qdev_get_gpio_in(armv7m, 100 + i));
++    }
++}
++
++static char *mimxrt1061_get_ocotp(Object *obj, Error **errp)
++{
++    return g_strdup(MIMXRT1061_MACHINE(obj)->ocotp_file);
++}
++
++static void mimxrt1061_set_ocotp(Object *obj, const char *value, Error **errp)
++{
++    Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(obj);
++
++    g_free(s->ocotp_file);
++    s->ocotp_file = g_strdup(value);
++}
++
++static void mimxrt1061_finalize(Object *obj)
++{
++    g_free(MIMXRT1061_MACHINE(obj)->ocotp_file);
++}
++
++static void mimxrt1061_machine_init(ObjectClass *klass, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(klass);
++    static const char * const valid_cpu_types[] = {
++        ARM_CPU_TYPE_NAME("cortex-m7"),
++        NULL
++    };
++
++    object_class_property_add_str(klass, "ocotp", mimxrt1061_get_ocotp,
++                                  mimxrt1061_set_ocotp);
++    object_class_property_set_description(klass, "ocotp",
++                                          "External OCOTP shadow dump");
++    mc->desc = "NXP i.MX RT1061 (Cortex-M7, FlexSPI NOR)";
++    mc->init = mimxrt1061_init;
++    mc->valid_cpu_types = valid_cpu_types;
++}
++
++static const TypeInfo mimxrt1061_type = {
++    .name = TYPE_MIMXRT1061_MACHINE,
++    .parent = TYPE_MACHINE,
++    .interfaces = arm_machine_interfaces,
++    .instance_size = sizeof(Mimxrt1061MachineState),
++    .instance_finalize = mimxrt1061_finalize,
++    .class_init = mimxrt1061_machine_init,
++};
++
++static void mimxrt1061_register_types(void)
++{
++    type_register_static(&mimxrt1061_ccm_type);
++    type_register_static(&mimxrt1061_type);
++}
++
++type_init(mimxrt1061_register_types)
+diff --git a/hw/timer/imx_gpt.c b/hw/timer/imx_gpt.c
+index 6fb9e6e..2788717 100644
+--- a/hw/timer/imx_gpt.c
++++ b/hw/timer/imx_gpt.c
+@@ -139,13 +139,23 @@ static const IMXClk imx8mp_gpt_clocks[] = {
+     CLK_NONE,      /* 111 not defined */
+ };
+ 
++#define GPT_CR_EN_24M BIT(10)
++
+ /* Must be called from within ptimer_transaction_begin/commit block */
+ static void imx_gpt_set_freq(IMXGPTState *s)
+ {
+     uint32_t clksrc = extract32(s->cr, GPT_CR_CLKSRC_SHIFT, 3);
+ 
+-    s->freq = imx_ccm_get_clock_frequency(s->ccm,
+-                                          s->clocks[clksrc]) / (1 + s->pr);
++    IMXClk clock = s->clocks[clksrc];
++    unsigned int divisor = 1 + extract32(s->pr, 0, 12);
++
++    if (s->has_24m_prescaler && clock == CLK_HIGH) {
++        divisor *= 1 + extract32(s->pr, 12, 4);
++        if (!(s->cr & GPT_CR_EN_24M)) {
++            clock = CLK_NONE;
++        }
++    }
++    s->freq = imx_ccm_get_clock_frequency(s->ccm, clock) / divisor;
+ 
+     trace_imx_gpt_set_freq(clksrc, s->freq);
+ 
+@@ -424,6 +434,9 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
+     case 0:
+         oldreg = s->cr;
+         s->cr = value & ~0x7c14;
++        if (s->has_24m_prescaler) {
++            s->cr |= value & GPT_CR_EN_24M;
++        }
+         if (s->cr & GPT_CR_SWR) { /* force reset */
+             /* handle the reset */
+             imx_gpt_soft_reset(DEVICE(s));
+@@ -455,7 +468,7 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
+         break;
+ 
+     case 1: /* Prescaler */
+-        s->pr = value & 0xfff;
++        s->pr = value & (s->has_24m_prescaler ? 0xffff : 0xfff);
+         ptimer_transaction_begin(s->timer);
+         imx_gpt_update_count(s);
+         imx_gpt_set_freq(s);
+@@ -650,6 +663,17 @@ static const TypeInfo imx8mp_gpt_info = {
+     .instance_init = imx8mp_gpt_init,
+ };
+ 
++static void imxrt1061_gpt_init(Object *obj)
++{
++    IMX_GPT(obj)->has_24m_prescaler = true;
++}
++
++static const TypeInfo imxrt1061_gpt_info = {
++    .name = TYPE_IMXRT1061_GPT,
++    .parent = TYPE_IMX7_GPT,
++    .instance_init = imxrt1061_gpt_init,
++};
++
+ static void imx_gpt_register_types(void)
+ {
+     type_register_static(&imx25_gpt_info);
+@@ -658,6 +682,7 @@ static void imx_gpt_register_types(void)
+     type_register_static(&imx6ul_gpt_info);
+     type_register_static(&imx7_gpt_info);
+     type_register_static(&imx8mp_gpt_info);
++    type_register_static(&imxrt1061_gpt_info);
+ }
+ 
+ type_init(imx_gpt_register_types)
+diff --git a/include/hw/timer/imx_gpt.h b/include/hw/timer/imx_gpt.h
+index 672dc46..9b91595 100644
+--- a/include/hw/timer/imx_gpt.h
++++ b/include/hw/timer/imx_gpt.h
+@@ -81,6 +81,7 @@
+ #define TYPE_IMX6UL_GPT "imx6ul.gpt"
+ #define TYPE_IMX7_GPT "imx7.gpt"
+ #define TYPE_IMX8MP_GPT "imx8mp.gpt"
++#define TYPE_IMXRT1061_GPT "imxrt1061.gpt"
+ 
+ #define TYPE_IMX_GPT TYPE_IMX25_GPT
+ 
+@@ -117,6 +118,7 @@ struct IMXGPTState {
+     qemu_irq irq;
+ 
+     const IMXClk *clocks;
++    bool has_24m_prescaler;
+ };
+ 
+ #endif /* IMX_GPT_H */
+-- 
+2.56.0
+
