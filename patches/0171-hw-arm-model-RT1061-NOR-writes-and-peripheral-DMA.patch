@@ -1,0 +1,568 @@
+From ae524aaf3a3f575ac0c4c9713c8fed289a6e9208 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:12:18 -0500
+Subject: [PATCH] hw/arm: model RT1061 NOR writes and peripheral DMA
+
+Program and erase the virtual NOR with the FlexSPI IP FIFO and flash
+protection bits. Route LPI2C requests through DMAMUX to eDMA and expose
+the board power controller register interface.
+---
+ hw/arm/mimxrt1061.c   | 168 ++++++++++++++++++++++++++++++++++++------
+ hw/dma/rt1061_edma.c  | 118 ++++++++++++++++++++++++++++-
+ hw/i2c/rt1061_lpi2c.c |  69 ++++++++++++++++-
+ 3 files changed, 329 insertions(+), 26 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 1643e11..b978b7f 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -52,4 +52,9 @@
+ #define NOR_WEL       BIT(1)
+ #define NOR_QUAD_ENABLE BIT(1)
++#define NOR_SRP1      BIT(0)
++#define NOR_TB        BIT(5)
++#define NOR_SEC       BIT(6)
++#define NOR_CMP       BIT(6)
++#define NOR_PAGE_SIZE 256
+ #define FLEXSPI_SWRESET BIT(0)
+ #define FLEXSPI_SEQIDLE BIT(0)
+@@ -211,5 +216,9 @@ typedef struct Mimxrt1061MachineState {
+     uint32_t flash_size;
+     unsigned int flexspi_rx_len;
+-    unsigned int flexspi_status_write_len;
++    unsigned int flexspi_tx_len;
++    unsigned int flexspi_tx_pos;
++    uint32_t flexspi_tx_addr;
++    bool flexspi_write_status;
++    uint8_t flexspi_tx[NOR_PAGE_SIZE];
+     uint8_t nor_status[2];
+     uint8_t flexspi_rx[FLEXSPI_TFDR - FLEXSPI_RFDR];
+@@ -265,4 +274,73 @@ static const MemoryRegionOps mimxrt1061_gpr_ops = {
+ };
+
++static bool mimxrt1061_nor_protected(Mimxrt1061MachineState *s,
++                                     uint32_t addr, unsigned int len)
++{
++    unsigned int bp = extract32(s->nor_status[0], 2, 3);
++    uint32_t size = 0;
++    uint32_t start;
++
++    if (bp == 7) {
++        size = s->flash_size;
++    } else if (bp) {
++        size = s->nor_status[0] & NOR_SEC ?
++               4 * KiB << MIN(bp - 1, 3) : 128 * KiB << bp;
++        size = MIN(size, s->flash_size);
++    }
++    start = s->nor_status[0] & NOR_TB ? 0 : s->flash_size - size;
++    return s->nor_status[1] & NOR_CMP ?
++           addr < start || addr + len > start + size :
++           size && addr < start + size && addr + len > start;
++}
++
++static void mimxrt1061_flexspi_push_tx(Mimxrt1061MachineState *s)
++{
++    unsigned int watermark =
++        8 * (extract32(s->flexspi_regs[FLEXSPI_IPTXFCR / 4], 2, 4) + 1);
++    unsigned int count = MIN(watermark, s->flexspi_tx_len - s->flexspi_tx_pos);
++    uint32_t *intr = &s->flexspi_regs[FLEXSPI_INTR / 4];
++
++    for (unsigned int i = 0; i < count; i++) {
++        uint32_t value = s->flexspi_regs[FLEXSPI_TFDR / 4 + i / 4];
++
++        s->flexspi_tx[s->flexspi_tx_pos++] = value >> ((i % 4) * 8);
++    }
++
++    if (s->flexspi_tx_pos < s->flexspi_tx_len) {
++        *intr |= FLEXSPI_IPTXWE;
++        return;
++    }
++
++    if (s->nor_status[0] & NOR_WEL) {
++        if (s->flexspi_write_status && !(s->nor_status[1] & NOR_SRP1)) {
++            s->nor_status[0] = s->flexspi_tx[0] & 0xfc;
++            if (s->flexspi_tx_len == 2) {
++                s->nor_status[1] = s->flexspi_tx[1];
++            }
++        } else if (!s->flexspi_write_status) {
++            uint32_t page = QEMU_ALIGN_DOWN(s->flexspi_tx_addr, NOR_PAGE_SIZE);
++            unsigned int offset = s->flexspi_tx_addr - page;
++
++            if (!mimxrt1061_nor_protected(s, page, NOR_PAGE_SIZE)) {
++                const uint8_t *flash = memory_region_get_ram_ptr(&s->flash);
++                uint8_t data[NOR_PAGE_SIZE];
++
++                memcpy(data, flash + page, sizeof(data));
++                for (unsigned int i = 0; i < s->flexspi_tx_len; i++) {
++                    data[(offset + i) % NOR_PAGE_SIZE] &= s->flexspi_tx[i];
++                }
++                address_space_write_rom(&address_space_memory,
++                                        FLASH_BASE + page,
++                                        MEMTXATTRS_UNSPECIFIED, data,
++                                        sizeof(data));
++            }
++        }
++        s->nor_status[0] &= ~NOR_WEL;
++    }
++
++    s->flexspi_tx_len = 0;
++    *intr |= FLEXSPI_IPCMDDONE;
++}
++
+ static void mimxrt1061_flexspi_command(Mimxrt1061MachineState *s)
+ {
+@@ -271,8 +349,13 @@ static void mimxrt1061_flexspi_command(Mimxrt1061MachineState *s)
+     unsigned int len = extract32(config, 0, 16);
+     uint32_t command = s->flexspi_regs[FLEXSPI_LUT / 4 + seq * 4] & 0xffff;
++    uint8_t opcode = command;
+     unsigned int instruction = extract32(command, 10, 6);
+     uint32_t addr = s->flexspi_regs[FLEXSPI_IPCR0 / 4];
+     uint32_t *intr = &s->flexspi_regs[FLEXSPI_INTR / 4];
+
++    if (s->flexspi_tx_len) {
++        *intr |= FLEXSPI_IPCMDERR;
++        return;
++    }
+     s->flexspi_rx_len = 0;
+     memset(s->flexspi_rx, 0, sizeof(s->flexspi_rx));
+@@ -282,18 +365,55 @@ static void mimxrt1061_flexspi_command(Mimxrt1061MachineState *s)
+         return;
+     }
+-    if (instruction != 1 || len > sizeof(s->flexspi_rx)) {
++    if (instruction != 1) {
+         *intr |= FLEXSPI_IPCMDERR;
+         return;
+     }
+-    switch (command & 0xff) {
+-    case 0x01: /* Write status register 1, optionally followed by 2. */
+-        if (!(s->nor_status[0] & NOR_WEL) ||
+-            !len || len > sizeof(s->nor_status)) {
++
++    if (opcode == 0x01 || opcode == 0x02 || opcode == 0x32) {
++        bool status = opcode == 0x01;
++        uint32_t page = QEMU_ALIGN_DOWN(addr, NOR_PAGE_SIZE);
++
++        if (!len || (status ? len > sizeof(s->nor_status) :
++                     len > NOR_PAGE_SIZE || page >= s->flash_size ||
++                     NOR_PAGE_SIZE > s->flash_size - page)) {
+             *intr |= FLEXSPI_IPCMDERR;
+             return;
+         }
+-        s->flexspi_status_write_len = len;
++        s->flexspi_write_status = status;
++        s->flexspi_tx_addr = addr;
++        s->flexspi_tx_len = len;
++        s->flexspi_tx_pos = 0;
+         *intr |= FLEXSPI_IPTXWE;
+         return;
++    }
++    if (len > sizeof(s->flexspi_rx)) {
++        *intr |= FLEXSPI_IPCMDERR;
++        return;
++    }
++    switch (opcode) {
++    case 0x20: /* Sector erase */
++    case 0x52: /* 32 KiB block erase */
++    case 0xd8: { /* 64 KiB block erase */
++        unsigned int size = opcode == 0x20 ? 4 * KiB :
++                            opcode == 0x52 ? 32 * KiB : 64 * KiB;
++        uint32_t block = QEMU_ALIGN_DOWN(addr, size);
++
++        if (len || block >= s->flash_size || size > s->flash_size - block) {
++            *intr |= FLEXSPI_IPCMDERR;
++            return;
++        }
++        if (s->nor_status[0] & NOR_WEL) {
++            if (!mimxrt1061_nor_protected(s, block, size)) {
++                g_autofree uint8_t *erased = g_malloc(size);
++
++                memset(erased, 0xff, size);
++                address_space_write_rom(&address_space_memory,
++                                        FLASH_BASE + block,
++                                        MEMTXATTRS_UNSPECIFIED, erased, size);
++            }
++            s->nor_status[0] &= ~NOR_WEL;
++        }
++        break;
++    }
+     case 0x04: /* Write Disable */
+         s->nor_status[0] &= ~NOR_WEL;
+@@ -339,5 +459,5 @@ static uint64_t mimxrt1061_flexspi_read(void *opaque, hwaddr offset,
+     switch (offset) {
+     case FLEXSPI_STS0:
+-        return s->flexspi_status_write_len ? 0 :
++        return s->flexspi_tx_len ? 0 :
+                FLEXSPI_SEQIDLE | FLEXSPI_ARBIDLE;
+     case FLEXSPI_STS2:
+@@ -361,5 +481,5 @@ static void mimxrt1061_flexspi_write(void *opaque, hwaddr offset,
+         if (value & FLEXSPI_SWRESET) {
+             s->flexspi_rx_len = 0;
+-            s->flexspi_status_write_len = 0;
++            s->flexspi_tx_len = 0;
+             s->flexspi_regs[FLEXSPI_INTR / 4] = 0;
+         }
+@@ -368,13 +488,6 @@ static void mimxrt1061_flexspi_write(void *opaque, hwaddr offset,
+     case FLEXSPI_INTR:
+         s->flexspi_regs[offset / 4] &= ~value;
+-        if ((value & FLEXSPI_IPTXWE) && s->flexspi_status_write_len) {
+-            uint32_t data = s->flexspi_regs[FLEXSPI_TFDR / 4];
+-
+-            s->nor_status[0] = data & 0xfc;
+-            if (s->flexspi_status_write_len == 2) {
+-                s->nor_status[1] = data >> 8;
+-            }
+-            s->flexspi_status_write_len = 0;
+-            s->flexspi_regs[offset / 4] |= FLEXSPI_IPCMDDONE;
++        if ((value & FLEXSPI_IPTXWE) && s->flexspi_tx_len) {
++            mimxrt1061_flexspi_push_tx(s);
+         }
+         if (value & FLEXSPI_IPRXWA) {
+@@ -1188,5 +1301,5 @@ static void mimxrt1061_reset(void *opaque)
+     memset(s->dcdc_regs, 0, sizeof(s->dcdc_regs));
+     s->flexspi_rx_len = 0;
+-    s->flexspi_status_write_len = 0;
++    s->flexspi_tx_len = 0;
+     s->nor_status[0] &= ~NOR_WEL;
+     memset(s->flexspi_rx, 0, sizeof(s->flexspi_rx));
+@@ -1297,7 +1410,8 @@ static const TypeInfo mimxrt1061_ccm_type = {
+ };
+
+-static void mimxrt1061_init_i2c(DeviceState *armv7m)
++static void mimxrt1061_init_i2c(DeviceState *armv7m, DeviceState *edma)
+ {
+     const unsigned int instances[] = { 1, 3, 4 };
++    const unsigned int mux_sources[] = { 17, 18, 82 };
+
+     for (int i = 0; i < ARRAY_SIZE(instances); i++) {
+@@ -1309,8 +1423,14 @@ static void mimxrt1061_init_i2c(DeviceState *armv7m)
+         sysbus_mmio_map(bus, 0, 0x403f0000 + index * 0x4000);
+         sysbus_connect_irq(bus, 0, qdev_get_gpio_in(armv7m, 28 + index));
+-        if (instances[i] == 4) {
++        qdev_connect_gpio_out_named(dev, "dma", 0,
++            qdev_get_gpio_in_named(edma, "request", mux_sources[i]));
++        if (instances[i] == 3 || instances[i] == 4) {
+             I2CBus *i2c = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
+
+-            i2c_slave_create_simple(i2c, "rt1061-touch", 0x08);
++            if (instances[i] == 3) {
++                i2c_slave_create_simple(i2c, "rt1061-power", 0x36);
++            } else {
++                i2c_slave_create_simple(i2c, "rt1061-touch", 0x08);
++            }
+         }
+     }
+@@ -1451,5 +1571,4 @@ static void mimxrt1061_init(MachineState *machine)
+     qdev_realize_and_unref(qdev_new(TYPE_FLINTSTONE_BOARD), NULL,
+                            &error_fatal);
+-    mimxrt1061_init_i2c(armv7m);
+
+     dbi = SYS_BUS_DEVICE(qdev_new("rt1061-dbi"));
+@@ -1461,8 +1580,11 @@ static void mimxrt1061_init(MachineState *machine)
+     sysbus_realize_and_unref(edma, &error_fatal);
+     sysbus_mmio_map(edma, 0, 0x400e8000);
++    sysbus_mmio_map(edma, 1, 0x400ec000);
+     for (int i = 0; i <= 16; i++) {
+         sysbus_connect_irq(edma, i, qdev_get_gpio_in(armv7m, i));
+     }
+
++    mimxrt1061_init_i2c(armv7m, DEVICE(edma));
++
+     ccm = qdev_new(TYPE_MIMXRT1061_CCM);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(ccm), &error_fatal);
+diff --git a/hw/dma/rt1061_edma.c b/hw/dma/rt1061_edma.c
+index 16eb8e2..93450fa 100644
+--- a/hw/dma/rt1061_edma.c
++++ b/hw/dma/rt1061_edma.c
+@@ -1,4 +1,4 @@
+ /*
+- * i.MX RT1061 eDMA software-triggered transfers.
++ * i.MX RT1061 eDMA and DMAMUX.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+@@ -9,4 +9,5 @@
+ #include "qemu/units.h"
+ #include "qemu/bswap.h"
++#include "qemu/main-loop.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/sysbus.h"
+@@ -38,4 +39,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Edma, RT1061_EDMA)
+ #define EDMA_EARS  0x44
+ #define EDMA_PRI   0x100
++#define EDMA_HALT  BIT(5)
++
++#define DMAMUX_SOURCES 128
++#define DMAMUX_ALWAYS  BIT(29)
++#define DMAMUX_TRIGGER BIT(30)
++#define DMAMUX_ENABLE  BIT(31)
+
+ #define TCD_START    BIT(0)
+@@ -50,4 +57,8 @@ struct Rt1061Edma {
+     SysBusDevice parent_obj;
+     MemoryRegion mmio;
++    MemoryRegion mux_mmio;
++    uint32_t mux[EDMA_CHANNELS];
++    bool requests[DMAMUX_SOURCES];
++    QEMUBH *request_bh;
+     qemu_irq irq[EDMA_ERROR_IRQ + 1];
+     uint8_t regs[0x120];
+@@ -89,5 +100,5 @@ static void rt1061_edma_transfer(Rt1061Edma *s, unsigned int ch)
+
+     stw_le_p(t + 0x1c, csr);
+-    if (s->active || (cr & BIT(5))) {
++    if (s->active || (cr & EDMA_HALT)) {
+         return;
+     }
+@@ -156,7 +167,90 @@ failed:
+     stl_le_p(&s->regs[EDMA_ES], BIT(31) | (ch << 8) | error);
+     stl_le_p(&s->regs[EDMA_ERR], ldl_le_p(&s->regs[EDMA_ERR]) | BIT(ch));
++    if (cr & BIT(4)) { /* Halt On Error */
++        stl_le_p(&s->regs[EDMA_CR], cr | EDMA_HALT);
++    }
+     rt1061_edma_irqs(s);
+ }
+
++static uint32_t rt1061_edma_requests(Rt1061Edma *s)
++{
++    uint32_t requests = 0;
++
++    for (unsigned int ch = 0; ch < EDMA_CHANNELS; ch++) {
++        uint32_t config = s->mux[ch];
++        unsigned int source = extract32(config, 0, 7);
++
++        if ((config & (DMAMUX_ENABLE | DMAMUX_TRIGGER)) == DMAMUX_ENABLE &&
++            ((config & DMAMUX_ALWAYS) || s->requests[source])) {
++            requests |= BIT(ch);
++        }
++    }
++    return requests;
++}
++
++static uint32_t rt1061_edma_pending(Rt1061Edma *s)
++{
++    if (ldl_le_p(&s->regs[EDMA_CR]) & EDMA_HALT) {
++        return 0;
++    }
++    return rt1061_edma_requests(s) & ldl_le_p(&s->regs[EDMA_ERQ]) &
++           ~ldl_le_p(&s->regs[EDMA_ERR]);
++}
++
++static void rt1061_edma_schedule(Rt1061Edma *s)
++{
++    if (!s->active && rt1061_edma_pending(s)) {
++        qemu_bh_schedule(s->request_bh);
++    }
++}
++
++static void rt1061_edma_run_requests(void *opaque)
++{
++    Rt1061Edma *s = opaque;
++
++    /* Give the CPU and main loop time between bursts of minor loops. */
++    for (unsigned int i = 0; i < 128; i++) {
++        uint32_t pending = rt1061_edma_pending(s);
++
++        if (!pending) {
++            return;
++        }
++        rt1061_edma_transfer(s, ctz32(pending));
++    }
++    rt1061_edma_schedule(s);
++}
++
++static void rt1061_edma_set_request(void *opaque, int source, int level)
++{
++    Rt1061Edma *s = opaque;
++
++    s->requests[source] = level != 0;
++    rt1061_edma_schedule(s);
++}
++
++static uint64_t rt1061_dmamux_read(void *opaque, hwaddr offset,
++                                  unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    return s->mux[offset / 4];
++}
++
++static void rt1061_dmamux_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    s->mux[offset / 4] = value;
++    rt1061_edma_schedule(s);
++}
++
++static const MemoryRegionOps rt1061_dmamux_ops = {
++    .read = rt1061_dmamux_read,
++    .write = rt1061_dmamux_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
+ static uint64_t rt1061_edma_read(void *opaque, hwaddr offset, unsigned int size)
+ {
+@@ -167,4 +261,7 @@ static uint64_t rt1061_edma_read(void *opaque, hwaddr offset, unsigned int size)
+         return ldn_le_p((uint8_t *)s->tcd + offset - EDMA_TCD_BASE, size);
+     }
++    if (offset == EDMA_HRS) {
++        return rt1061_edma_requests(s);
++    }
+     if (offset + size <= sizeof(s->regs)) {
+         return ldn_le_p(s->regs + offset, size);
+@@ -244,4 +341,5 @@ static void rt1061_edma_write(void *opaque, hwaddr offset, uint64_t value,
+     }
+     rt1061_edma_irqs(s);
++    rt1061_edma_schedule(s);
+ }
+
+@@ -260,4 +358,6 @@ static void rt1061_edma_reset(DeviceState *dev)
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->tcd, 0, sizeof(s->tcd));
++    memset(s->mux, 0, sizeof(s->mux));
++    qemu_bh_cancel(s->request_bh);
+     for (int i = 0; i < EDMA_CHANNELS; i++) {
+         s->regs[EDMA_PRI + (i ^ 3)] = (i & 15) | ((i >> 4) << 4);
+@@ -275,4 +375,10 @@ static void rt1061_edma_init(Object *obj)
+                           EDMA_TCD_BASE + sizeof(s->tcd));
+     sysbus_init_mmio(dev, &s->mmio);
++    memory_region_init_io(&s->mux_mmio, obj, &rt1061_dmamux_ops, s,
++                          "rt1061-dmamux", sizeof(s->mux));
++    sysbus_init_mmio(dev, &s->mux_mmio);
++    qdev_init_gpio_in_named(DEVICE(obj), rt1061_edma_set_request, "request",
++                            DMAMUX_SOURCES);
++    s->request_bh = qemu_bh_new(rt1061_edma_run_requests, s);
+     for (int i = 0; i < ARRAY_SIZE(s->irq); i++) {
+         sysbus_init_irq(dev, &s->irq[i]);
+@@ -280,4 +386,11 @@ static void rt1061_edma_init(Object *obj)
+ }
+
++static void rt1061_edma_finalize(Object *obj)
++{
++    Rt1061Edma *s = RT1061_EDMA(obj);
++
++    qemu_bh_delete(s->request_bh);
++}
++
+ static void rt1061_edma_class_init(ObjectClass *klass, const void *data)
+ {
+@@ -293,4 +406,5 @@ static const TypeInfo rt1061_edma_info = {
+     .instance_size = sizeof(Rt1061Edma),
+     .instance_init = rt1061_edma_init,
++    .instance_finalize = rt1061_edma_finalize,
+     .class_init = rt1061_edma_class_init,
+ };
+diff --git a/hw/i2c/rt1061_lpi2c.c b/hw/i2c/rt1061_lpi2c.c
+index f89b209..648b7a3 100644
+--- a/hw/i2c/rt1061_lpi2c.c
++++ b/hw/i2c/rt1061_lpi2c.c
+@@ -8,4 +8,5 @@
+ #include "qemu/bitops.h"
+ #include "qemu/fifo8.h"
++#include "qemu/log.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/sysbus.h"
+@@ -18,4 +19,5 @@ OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Lpi2c, RT1061_LPI2C)
+ #define MSR   0x14
+ #define MIER  0x18
++#define MDER  0x1c
+ #define MFCR  0x58
+ #define MFSR  0x5c
+@@ -42,4 +44,5 @@ struct Rt1061Lpi2c {
+     I2CBus *bus;
+     qemu_irq irq;
++    qemu_irq drq;
+     Fifo8 rx;
+     unsigned int rx_pending;
+@@ -83,5 +86,9 @@ static uint32_t lpi2c_status(Rt1061Lpi2c *s)
+ static void lpi2c_irq(Rt1061Lpi2c *s)
+ {
+-    qemu_set_irq(s->irq, (lpi2c_status(s) & s->regs[MIER / 4]) != 0);
++    uint32_t status = lpi2c_status(s);
++
++    qemu_set_irq(s->irq, (status & s->regs[MIER / 4]) != 0);
++    qemu_set_irq(s->drq, (s->regs[MCR / 4] & MEN) &&
++                 (status & s->regs[MDER / 4] & (TDF | RDF)));
+ }
+
+@@ -132,4 +139,7 @@ static void lpi2c_cmd(Rt1061Lpi2c *s, uint32_t value)
+         s->recv = data & 1;
+         if (i2c_start_transfer(s->bus, data >> 1, s->recv)) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "rt1061-lpi2c: NACK from address 0x%02x\n",
++                          data >> 1);
+             s->regs[MSR / 4] |= NDF;
+         }
+@@ -226,4 +236,5 @@ static void lpi2c_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sysbus, &s->mmio);
+     sysbus_init_irq(sysbus, &s->irq);
++    qdev_init_gpio_out_named(dev, &s->drq, "dma", 1);
+ }
+
+@@ -293,4 +304,55 @@ static void touch_class_init(ObjectClass *klass, const void *data)
+ }
+
++#define TYPE_RT1061_POWER "rt1061-power"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Power, RT1061_POWER)
++
++struct Rt1061Power {
++    I2CSlave parent_obj;
++    uint8_t regs[256];
++    uint8_t reg;
++    bool select_reg;
++};
++
++static int rt1061_power_event(I2CSlave *slave, enum i2c_event event)
++{
++    Rt1061Power *s = RT1061_POWER(slave);
++
++    if (event == I2C_START_SEND) {
++        s->select_reg = true;
++    }
++    return 0;
++}
++
++static int rt1061_power_send(I2CSlave *slave, uint8_t value)
++{
++    Rt1061Power *s = RT1061_POWER(slave);
++
++    if (s->select_reg) {
++        s->reg = value;
++        s->select_reg = false;
++    } else {
++        s->regs[s->reg++] = value;
++    }
++    return 0;
++}
++
++static uint8_t rt1061_power_recv(I2CSlave *slave)
++{
++    Rt1061Power *s = RT1061_POWER(slave);
++    uint8_t reg = s->reg++;
++
++    return reg == 0 ? 1 : s->regs[reg];
++}
++
++static void rt1061_power_class_init(ObjectClass *klass, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "Nest RT1061 power controller registers";
++    sc->event = rt1061_power_event;
++    sc->send = rt1061_power_send;
++    sc->recv = rt1061_power_recv;
++}
++
+ static const TypeInfo lpi2c_types[] = {
+     {
+@@ -304,4 +366,9 @@ static const TypeInfo lpi2c_types[] = {
+         .instance_size = sizeof(Rt1061Touch),
+         .class_init = touch_class_init,
++    }, {
++        .name = TYPE_RT1061_POWER,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Rt1061Power),
++        .class_init = rt1061_power_class_init,
+     },
+ };

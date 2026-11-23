@@ -30,20 +30,26 @@ requires OCOTP data from the same thermostat as the SPI NOR dump. Pass
 `--ocotp /path/to/ocotp-shadow.bin` to the launcher, or use
 `-M mimxrt1061,ocotp=/path/to/ocotp-shadow.bin` directly. The file is a 1,280-byte
 raw snapshot of the shadow window at `0x401f4400`, in guest byte order.
-Keep the snapshot external to the repository.
+Keep the snapshot external to the repository. The flash-backed KVS also
+authenticates sector headers with an AES-CMAC key read from OCOTP.
 
 Virtual OCOTP starts blank when no snapshot is supplied. Guest-programmed
-bits survive resets within the QEMU process. The flash contents are
-read-only. ADC inputs default to ground, which the reference firmware
-reports as `PROTO_0`. For a direct QEMU launch, set a raw 12-bit sample
-with a machine property such as `adc2-input3=2048`. Each ADC has inputs
+bits survive resets within the QEMU process. NOR program and erase
+operations update the in-memory flash. ADC inputs default to ground, which
+the reference firmware reports as `PROTO_0`. To set a raw 12-bit sample,
+use a machine property such as `adc2-input3=2048`. Each ADC has inputs
 0 through 15, and the result is scaled to the guest's selected resolution.
 
-The SEMC DBI panel handles DCS addressing and RGB565 writes, including
-software-triggered eDMA transfers. GPIO4 pin 26 selects Tianma when high
-and BOE when low. LPUART3 provides Broadcom BLE HCI setup responses, or
-accepts a second QEMU serial backend for an external controller. LPI2C4
-exposes the touch controller probe at address `0x08`.
+The SEMC DBI panel handles DCS addressing and RGB565 writes. GPIO4 pin 26
+selects Tianma when high and BOE when low. LPUART3 provides Broadcom BLE
+HCI setup responses, or accepts a second QEMU serial backend for an
+external controller.
+
+DMAMUX routes LPI2C requests to eDMA and supports always-on requests for
+memory and display transfers. LPI2C3 exposes a basic power-controller
+register model at address `0x36`. LPI2C4 exposes the touch controller probe
+at address `0x08`. Set `adc2-input0=3800` on the machine to present a raw
+battery sample of about 3.06 V to the reference firmware.
 
 BLE commissioning, touch firmware and gestures, Soli ranging, and
-battery and load-switch behavior require further modeling.
+analog battery and load-switch behavior require further modeling.

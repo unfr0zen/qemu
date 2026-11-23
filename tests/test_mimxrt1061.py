@@ -17,7 +17,8 @@ QEMU = os.environ.get("QEMU_SYSTEM_ARM")
 
 @unittest.skipUnless(QEMU, "set QEMU_SYSTEM_ARM to a patched QEMU")
 class Mimxrt1061BootTests(unittest.TestCase):
-    def flash_image(self, *, read_fuse=False):
+    @staticmethod
+    def flash_image(*, read_fuse=False):
         image = bytearray(0x2000)
         image[:4] = b"FCFB"
         struct.pack_into("<I", image, 0x50, len(image))
@@ -83,11 +84,15 @@ class Mimxrt1061BootTests(unittest.TestCase):
 @unittest.skipUnless(QEMU, "set QEMU_SYSTEM_ARM to a patched QEMU")
 class Mimxrt1061PeripheralTests(unittest.TestCase):
     @contextlib.contextmanager
-    def machine(self, panel):
+    def machine(self, panel, *, flash=None):
         with tempfile.TemporaryDirectory(prefix="rt1061-qtest-") as directory:
             root = Path(directory)
-            with subprocess.Popen([
-                QEMU, "-M", f"mimxrt1061,panel={panel},adc2-input3=2048",
+            args = [QEMU, "-M", f"mimxrt1061,panel={panel},adc2-input3=2048"]
+            if flash is not None:
+                image = root / "flash.bin"
+                image.write_bytes(flash)
+                args += ["-kernel", str(image)]
+            with subprocess.Popen(args + [
                 "-accel", "qtest", "-nodefaults", "-display", "none",
                 "-qtest", f"unix:{root}/qtest,server=on,wait=off",
                 "-qmp", f"unix:{root}/qmp,server=on,wait=off",
@@ -205,3 +210,84 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             for byte in (1, 3, 0x0c, 0):
                 self.write(0x4018c01c, byte)
             self.assertEqual([self.read(0x4018c01c) for _ in range(7)], [4, 14, 4, 1, 3, 12, 0])
+
+
+    def test_nor_program_erase_and_block_protect(self):
+        flash = Mimxrt1061BootTests.flash_image()
+        with self.machine("tianma", flash=flash) as root:
+            base = 0x402a8000
+
+            def command(opcode, address=0, length=0):
+                self.write(base + 0x14, 0xffffffff)
+                self.write(base + 0x200, 0x0400 | opcode)
+                self.write(base + 0xa0, address)
+                self.write(base + 0xa4, length)
+                self.write(base + 0xb0, 1)
+                self.assertEqual(self.read(base + 0x14), 0x40 if length else 1)
+
+            def data(*words):
+                for i, word in enumerate(words):
+                    self.write(base + 0x180 + 4 * i, word)
+                self.write(base + 0x14, 0x40)
+
+            command(0x06)
+            command(0x20, 0x1f00)
+            self.assertEqual(self.read(0x60001f00), 0xffffffff)
+
+            command(0x32, 0x1f00, 4)
+            data(0)
+            self.assertEqual(self.read(0x60001f00), 0xffffffff)
+
+            command(0x06)
+            command(0x32, 0x1f00, 12)
+            data(0x44434241, 0x48474645)
+            self.assertEqual(self.read(base + 0x14), 0x40)
+            self.assertEqual(self.read(0x60001f00), 0xffffffff)
+            data(0x4c4b4a49)
+            self.assertEqual(self.read(base + 0x14), 1)
+            self.assertEqual(self.read(0x60001f00), 0x44434241)
+            self.assertEqual(self.read(0x60001f08), 0x4c4b4a49)
+
+            command(0x06)
+            command(0x02, 0x1f00, 4)
+            data(0xffffffff)
+            self.assertEqual(self.read(0x60001f00), 0x44434241)
+
+            command(0x06)
+            command(0x01, length=1)
+            data(0x44)  # protect the top 4 KiB
+            command(0x06)
+            command(0x20, 0x1f00)
+            self.assertEqual(self.read(0x60001f00), 0x44434241)
+            self.assertEqual((root / "flash.bin").read_bytes(), flash)
+
+    def test_i2c_dma_request(self):
+        with self.machine("tianma"):
+            base = 0x403f8000
+            tcd3 = 0x400e9060
+
+            def transfer(src, dst, attr_offsets, iterations, size, direction):
+                self.write(base + 0x1c, direction)
+                self.write(tcd3, src)
+                self.write(tcd3 + 4, attr_offsets)
+                self.write(tcd3 + 8, size)
+                self.write(tcd3 + 0x10, dst)
+                self.write(tcd3 + 0x14, iterations << 16)
+                self.write(tcd3 + 0x1c, (iterations << 16) | 0x0a)
+                self.write(0x400e801b, 3, "b")
+                deadline = time.monotonic() + 5
+                while not self.read(0x400e8024) & (1 << 3):
+                    self.assertLess(time.monotonic(), deadline, "no eDMA completion")
+                    time.sleep(0.01)
+                self.assertEqual(self.read(0x400e800c), 0)
+                self.write(0x400e801f, 3, "b")
+
+            self.write(base + 0x10, 1)
+            self.write(0x400ec00c, (1 << 31) | 18)  # channel 3, LPI2C3
+            self.write(0x20200000, 0x0000046c)     # write address, register 0
+            self.write(0x20200004, 0x0100046d)     # read address, receive one byte
+            self.write(0x20200008, 0x0200, "w")    # stop
+            transfer(0x20200000, base + 0x60, 0x01010002, 5, 2, 1)
+            transfer(base + 0x70, 0x20200010, 0, 1, 1, 2)
+            self.assertEqual(self.read(0x20200010), 1)
+            self.assertTrue(self.read(base + 0x14) & 0x200)
