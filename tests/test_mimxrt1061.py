@@ -1,10 +1,14 @@
-"""FlexSPI image loading and Cortex-M7 reset on the i.MX RT1061."""
+"""FlexSPI boot and peripheral checks for the i.MX RT1061."""
 
+import contextlib
+import json
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -74,3 +78,108 @@ class Mimxrt1061BootTests(unittest.TestCase):
         result = self.boot(self.flash_image(), bytes(0x4ff))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"OCOTP shadow dump must be 0x500 bytes", result.stderr)
+
+
+@unittest.skipUnless(QEMU, "set QEMU_SYSTEM_ARM to a patched QEMU")
+class Mimxrt1061PeripheralTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def machine(self, panel):
+        with tempfile.TemporaryDirectory(prefix="rt1061-qtest-") as directory:
+            root = Path(directory)
+            with subprocess.Popen([
+                QEMU, "-M", f"mimxrt1061,panel={panel},adc2-input3=2048",
+                "-accel", "qtest", "-nodefaults", "-display", "none",
+                "-qtest", f"unix:{root}/qtest,server=on,wait=off",
+                "-qmp", f"unix:{root}/qmp,server=on,wait=off",
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    with contextlib.ExitStack() as stack:
+                        for name in ("qtest", "qmp"):
+                            path = root / name
+                            deadline = time.monotonic() + 5
+                            while not path.exists():
+                                self.assertIsNone(proc.poll(), "QEMU exited during startup")
+                                self.assertLess(time.monotonic(), deadline, f"{name} timeout")
+                                time.sleep(0.01)
+                            sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+                            sock.settimeout(5)
+                            sock.connect(str(path))
+                            stream = stack.enter_context(sock.makefile("rwb", buffering=0))
+                            setattr(self, name, stream)
+                        self.assertIn("QMP", json.loads(self.qmp.readline()))
+                        self.monitor("qmp_capabilities")
+                        yield root
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+    def monitor(self, command, **arguments):
+        self.qmp.write(json.dumps({"execute": command, "arguments": arguments}).encode()
+                       + b"\n")
+        while True:
+            result = json.loads(self.qmp.readline())
+            if "event" not in result:
+                self.assertIn("return", result)
+                return result["return"]
+
+    def command(self, request):
+        self.qtest.write(request.encode() + b"\n")
+        result = self.qtest.readline().decode().split()
+        self.assertEqual(result[0], "OK", result)
+        return result
+
+    def read(self, address):
+        return int(self.command(f"readl {address:#x}")[1], 16)
+
+    def write(self, address, value, size="l"):
+        self.command(f"write{size} {address:#x} {value:#x}")
+
+    def test_panel_straps_and_dma_scanout(self):
+        for panel in ("tianma", "boe"):
+            with self.subTest(panel=panel), self.machine(panel) as root:
+                self.assertEqual(self.read(0x401c4008), 1 << 26 if panel == "tianma" else 0)
+
+                self.write(0x402f002c, 0xb0000011)  # SEMC BR7
+                self.write(0x402f0080, 0x61)        # 16-bit DBI
+                for command in (0x11, 0x29, 0x2c):
+                    self.write(0xb0010000, command, "b")
+
+                self.write(0x20200000, 0x07e0f800)  # red, green RGB565 pixels
+                tcd5 = 0x400e90a0
+                self.write(tcd5, 0x20200000)        # SADDR
+                self.write(tcd5 + 4, 0x02010004)    # 32-bit reads, 16-bit writes
+                self.write(tcd5 + 8, 4)             # NBYTES
+                self.write(tcd5 + 0x10, 0xb0000000) # DADDR
+                self.write(tcd5 + 0x14, 1 << 16)    # one iteration, fixed destination
+                self.write(tcd5 + 0x1c, 0x00010003) # BITER=1, INTMAJOR, START
+                self.assertEqual(self.read(0x400e8024), 1 << 5)
+                self.assertEqual(self.read(tcd5 + 0x1c), 0x00010082)
+                self.write(0x400e801f, 5, "b")
+                self.assertEqual(self.read(0x400e8024), 0)
+
+                ppm = root / "lcd.ppm"
+                self.monitor("screendump", filename=str(ppm))
+                header, pixels = ppm.read_bytes().split(b"255\n", 1)
+                self.assertEqual(header, b"P6\n240 320\n")
+                self.assertEqual(pixels[:9], bytes.fromhex("ff000000ff00000000"))
+
+    def test_companion_interfaces(self):
+        with self.machine("tianma"):
+            self.write(0x400c8044, 2 << 2)
+            self.write(0x400c8000, 3)
+            self.assertEqual(self.read(0x400c8024), 2048)
+
+            self.write(0x403fc010, 1)
+            for word in (0x410, 0xfc, 0x411, 0x101, 0x200):
+                self.write(0x403fc060, word)
+            self.assertEqual([self.read(0x403fc070) for _ in range(3)], [0, 0, 0x4000])
+            self.assertTrue(self.read(0x403fc014) & 0x200)
+
+            self.write(0x4018c018, 0xc0000)
+            for byte in (1, 3, 0x0c, 0):
+                self.write(0x4018c01c, byte)
+            self.assertEqual([self.read(0x4018c01c) for _ in range(7)], [4, 14, 4, 1, 3, 12, 0])

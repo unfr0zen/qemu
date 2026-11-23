@@ -1128,9 +1128,8 @@ def main():
     ap.add_argument("--pins", help="name=LINE,... from the board's wiring")
     ap.add_argument("--name", default="Nest",
                     help="the unit, as the page titles it (e.g. 'Nest diamond3')")
-    ap.add_argument("--face", choices=("steel", "onyx"), default="steel",
-                    help="the housing the page draws: the steel-ring Learning "
-                         "thermostats, or the Thermostat E's white body")
+    ap.add_argument("--face", choices=("steel", "onyx", "rt1061"), default="steel",
+                    help="thermostat housing shown by the UI")
     ap.add_argument("--screen-period", type=float, default=0.01,
                     help="seconds between screendumps")
     ap.add_argument("--parent", type=int,

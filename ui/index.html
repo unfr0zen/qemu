@@ -30,7 +30,7 @@
   html, body { margin: 0; }
   /* The wheel over the device turns the ring and over the console scrolls
      it; the page stays put under either. */
-  html:has(#device:hover, #term:hover), html.wheel-lock { overflow: hidden; }
+  html:has(#device:not(.rt1061):hover, #term:hover), html.wheel-lock { overflow: hidden; }
   body {
     min-height: 100vh;
     background: radial-gradient(ellipse at 30% 15%, #67686d 0%, var(--bg) 45%, var(--bg-2) 100%);
@@ -103,9 +103,13 @@
   .wheelmark.lit { opacity: 1; }
   #led { fill: #1b211d; }
   #led.lit { fill: #2fbf55; filter: drop-shadow(0 0 1.5px rgba(47, 191, 85, .6)); }
-  /* Which housing is drawn: the steel ring, or the Thermostat E's white body
-     (/config "face"). */
-  svg.device:not(.onyx) .onyx, svg.device.onyx .steel { display: none; }
+  /* The housing follows the face selected by /config. */
+  svg.device:not(.onyx) .onyx, svg.device.onyx .steel,
+  svg.device:not(.rt1061) .rt1061, svg.device.rt1061 .steel { display: none; }
+  body.rt1061 .panels, body.rt1061 #sound, body.rt1061 .hint,
+  svg.device.rt1061 #marks, svg.device.rt1061 #button { display: none; }
+  svg.device.rt1061 #knob { cursor: default; }
+  svg.device.rt1061 #screenUnavailable { fill: #e4e7e8; }
   /* The E's frosted cover scatters the panel's light a little. */
   svg.device.onyx #screenCanvas { filter: blur(.5px); }
   svg.device.onyx #screenUnavailable { fill: #ff6a13; }
@@ -227,6 +231,17 @@
         <filter id="badgeShadow" x="-20%" y="-40%" width="140%" height="180%">
           <feDropShadow dx=".4" dy="1" stdDeviation="1" flood-opacity=".22"/>
         </filter>
+        <linearGradient id="charcoalBody" x2="1" y2="1">
+          <stop stop-color="#6e7378"/>
+          <stop offset=".33" stop-color="#383d41"/>
+          <stop offset=".82" stop-color="#23272a"/>
+          <stop offset="1" stop-color="#4f5459"/>
+        </linearGradient>
+        <linearGradient id="mirrorFace" x1=".12" y1="0" x2=".85" y2="1">
+          <stop stop-color="#c4c5c5"/>
+          <stop offset=".4" stop-color="#a0a1a2"/>
+          <stop offset="1" stop-color="#56595b"/>
+        </linearGradient>
         <clipPath id="screenClip">
           <circle id="screenCircle" cx="170" cy="170" r="112"/>
         </clipPath>
@@ -255,6 +270,14 @@
           <circle cx="170" cy="170" r="165.6" fill="none" stroke="#b9b8b3" stroke-width=".8"/>
           <circle cx="170" cy="170" r="150" fill="url(#onyxLens)"/>
           <circle cx="170" cy="170" r="150" fill="none" stroke="#bdbeba" stroke-width=".5"/>
+        </g>
+        <g class="rt1061">
+          <circle cx="170" cy="170" r="166" fill="url(#charcoalBody)"/>
+          <circle cx="170" cy="170" r="159" fill="url(#mirrorFace)"
+                  stroke="#545a5f" stroke-width="1"/>
+          <path d="M 326 133 A 159 159 0 0 1 326 207"
+                fill="none" stroke="#9ca1a5" stroke-opacity=".52"
+                stroke-width="2" stroke-linecap="round"/>
         </g>
         <g id="marks"></g>
       </g>
@@ -399,7 +422,7 @@
   }
 
   /* ---------- screen ---------- */
-  let gotFrame = false, onyx = false;
+  let gotFrame = false, onyx = false, rt1061 = false;
   // The panel (480x640) shows its top square turned upright; generic
   // screendumps fit entirely inside the circular display, centered on both axes.
   // The j49's panel (320x320) is a smaller display: 1.75" across to the
@@ -410,6 +433,16 @@
     const u32 = (o) => ((hdr.charCodeAt(o) << 24) | (hdr.charCodeAt(o + 1) << 16) |
                         (hdr.charCodeAt(o + 2) << 8) | hdr.charCodeAt(o + 3)) >>> 0;
     const width = u32(16), height = u32(20);
+    if (rt1061) {
+      const img = $("screen");
+      img.setAttribute("x", 80);
+      img.setAttribute("y", 50);
+      img.setAttribute("width", 180);
+      img.setAttribute("height", 240);
+      img.removeAttribute("transform");
+      $("screenCanvas").style.objectFit = "contain";
+      return;
+    }
     const panel = width === 480 && height === 640;
     const j49 = width === 320 && height === 320;
     const r = onyx ? 92 : j49 ? 94 : 112;            // the display's radius
@@ -446,7 +479,8 @@
       // QEMU's own placeholder (640x480, white on black) all but vanishes
       // behind the E's cover, so the onyx keeps the message up until the
       // LCDIF scans out its 320x320 panel.
-      const blank = onyx && (bitmap.width !== 320 || bitmap.height !== 320);
+      const blank = (onyx && (bitmap.width !== 320 || bitmap.height !== 320)) ||
+                    (rt1061 && (bitmap.width !== 240 || bitmap.height !== 320));
       if (blank !== !gotFrame) {
         gotFrame = !blank;
         $("screenUnavailable").style.display = blank ? "" : "none";
@@ -462,7 +496,7 @@
       const ctx = canvas.getContext("2d");
       ctx.drawImage(bitmap, 0, 0);
       bitmap.close();
-      if (onyx) frost(ctx, canvas.width, canvas.height);
+      if (onyx || rt1061) frost(ctx, canvas.width, canvas.height);
     });
     es.addEventListener("fps", (e) => { $("fpsDevice").textContent = e.data; });
   }
@@ -676,7 +710,7 @@
   const DETENT = 2 * Math.PI / STEPS;
   let acc = 0;
   knob.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("#button")) return;
+    if (rt1061 || e.target.closest("#button")) return;
     dragging = angleAt(e);
     acc = 0;
     knob.setPointerCapture(e.pointerId);
@@ -713,7 +747,8 @@
     document.documentElement.classList.remove("wheel-lock");
   }
   window.addEventListener("wheel", (e) => {
-    if (!$("device").contains(e.target) && !$("term").contains(e.target)) return;
+    if (!$("term").contains(e.target) &&
+        (rt1061 || !$("device").contains(e.target))) return;
     document.documentElement.classList.add("wheel-lock");
     clearTimeout(wheelLockTimer);
     wheelLockTimer = setTimeout(wheelUnlock, 1000);
@@ -722,6 +757,7 @@
     $(id).addEventListener("pointerleave", wheelUnlock);
   }
   $("device").addEventListener("wheel", (e) => {
+    if (rt1061) return;
     e.preventDefault();
     scrollAcc += e.deltaMode === 0 ? e.deltaY : e.deltaY * SCROLL_PX;
     const steps = Math.trunc(scrollAcc / SCROLL_PX);
@@ -748,11 +784,13 @@
   btn.addEventListener("pointerup", release);
   btn.addEventListener("pointercancel", release);
   $("device").addEventListener("keydown", (e) => {
+    if (rt1061) return;
     if (e.key === "ArrowRight" || e.key === "ArrowUp") { e.preventDefault(); turn(1); }
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") { e.preventDefault(); turn(-1); }
     if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); press(); }
   });
   $("device").addEventListener("keyup", (e) => {
+    if (rt1061) return;
     if (e.key === " " || e.key === "Enter") { e.preventDefault(); release(); }
   });
   window.addEventListener("blur", release);
@@ -766,6 +804,15 @@
     }
     onyx = cfg.face === "onyx";
     $("device").classList.toggle("onyx", onyx);
+    rt1061 = cfg.face === "rt1061";
+    document.body.classList.toggle("rt1061", rt1061);
+    $("device").classList.toggle("rt1061", rt1061);
+    if (rt1061) {
+      $("device").removeAttribute("tabindex");
+      $("screenCircle").setAttribute("r", 158);
+      $("screenPlaceholder").setAttribute("fill", "none");
+      document.querySelector(".logs .tip").textContent = "LPUART1 · click to type";
+    }
     if (onyx) {
       $("buttonFace").setAttribute("r", 150);   // the whole lens presses
       $("screenPlaceholder").setAttribute("fill", "none");
@@ -779,8 +826,10 @@
     ev.onerror = () => render({ linked: false, pins: last.pins });
     openLogs(ev);
     openScreen(ev);
-    pollWheel();
-    setInterval(pollWheel, 3000);
+    if (!rt1061) {
+      pollWheel();
+      setInterval(pollWheel, 3000);
+    }
   });
 })();
 </script>

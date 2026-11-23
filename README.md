@@ -47,7 +47,7 @@ system update, or hand the whole unit to an agent, without a thermostat on the b
 
 | Nest | Machine | SoC | Status |
 | --- | --- | --- | --- |
-| Learning Thermostat (4th gen) | [`-M mimxrt1061`](docs/qemu-mimxrt1061.md) | i.MX RT1061 | application startup, serial console |
+| Learning Thermostat (4th gen) | [`-M mimxrt1061`](docs/qemu-mimxrt1061.md) | i.MX RT1061 | application startup, display and serial UI |
 | Thermostat E (Display-4.x) | [`-M onyx`](docs/qemu-onyx.md) | i.MX6UL | full boot |
 | 3rd gen (Display-3.4) | [`-M diamond3`](docs/qemu.md) | i.MX6SoloX | full boot |
 | 2nd gen (Display-2.x) | [`-M j49`](docs/qemu-j49.md) | TI AM3703 | full boot |

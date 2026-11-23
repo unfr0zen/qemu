@@ -6,12 +6,12 @@ Subject: [PATCH] hw/arm: add MIMXRT1061 FlexSPI NOR boot machine
 Boot a raw FlexSPI XIP dump using its Cortex-M vector table and model the RT1061 peripherals used by the bootloader and application.
 ---
  MAINTAINERS                |    5 +
- hw/arm/Kconfig             |    9 +-
+ hw/arm/Kconfig             |    8 +
  hw/arm/meson.build         |    1 +
  hw/arm/mimxrt1061.c        | 1349 ++++++++++++++++++++++++++++++++++++
  hw/timer/imx_gpt.c         |   31 +-
  include/hw/timer/imx_gpt.h |    2 +
- 6 files changed, 1393 insertions(+), 4 deletions(-)
+ 6 files changed, 1393 insertions(+), 3 deletions(-)
  create mode 100644 hw/arm/mimxrt1061.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
@@ -31,7 +31,7 @@ index 0370970..0e809a7 100644
  M: Peter Maydell <peter.maydell@linaro.org>
  R: Jean-Christophe Dubois <jcd@tribudubois.net>
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 05242c2..dab1376 100644
+index 05242c2..08a964d 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -84,6 +84,14 @@ config MAX78000FTHR
@@ -49,14 +49,6 @@ index 05242c2..dab1376 100644
  config MPS3R
      bool
      default y
-@@ -218,7 +226,6 @@ config ONYX
-     select FSL_IMX6UL
-     select NEST_BOARD
-     select LM3695
--    select SPINEL_NCP
- 
- config J49
-     bool
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
 index a9ebc58..1f429d1 100644
 --- a/hw/arm/meson.build

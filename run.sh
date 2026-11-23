@@ -47,6 +47,7 @@
 #   ./run.sh --diamond [--ui]    # diamond from its own raw NAND
 #   ./run.sh --onyx [--ui]       # onyx (Nest Thermostat E) from its own image
 #   ./run.sh --machine diamond   # explicit machine selection
+#   ./run.sh --mimxrt1061 --flash FILE [--ui]  # RT1061 FlexSPI NOR
 #
 # QEMU_FORCE_DOCKER=1 runs a native build through Linux/Docker as well.
 # QEMU_DOCKER_ARGS adds options to that docker run (a network to join, say).
@@ -103,8 +104,9 @@ while [ $# -gt 0 ]; do
         --j49) [ -z "$machine_option" ] || { echo "ERROR: choose one machine" >&2; exit 1; }; machine_option=j49; shift ;;
         --diamond) [ -z "$machine_option" ] || { echo "ERROR: choose one machine" >&2; exit 1; }; machine_option=diamond; shift ;;
         --onyx) [ -z "$machine_option" ] || { echo "ERROR: choose one machine" >&2; exit 1; }; machine_option=onyx; shift ;;
+        --mimxrt1061) [ -z "$machine_option" ] || { echo "ERROR: choose one machine" >&2; exit 1; }; machine_option=mimxrt1061; shift ;;
         --machine) [ -z "$machine_option" ] || { echo "ERROR: choose one machine" >&2; exit 1; }
-                   case "$2" in diamond3|j49|diamond|onyx) machine_option=$2 ;; *) echo "ERROR: unknown machine: $2" >&2; exit 1 ;; esac
+                   case "$2" in diamond3|j49|diamond|onyx|mimxrt1061) machine_option=$2 ;; *) echo "ERROR: unknown machine: $2" >&2; exit 1 ;; esac
                    shift 2 ;;
         --root0) root=0; shift ;;
         --root1) root=1; shift ;;
@@ -129,6 +131,14 @@ while [ $# -gt 0 ]; do
     esac
 done
 machine=${machine_option:-diamond3}
+if [ "$machine" = mimxrt1061 ]; then
+    if [ "$builddir" = build-docker ] || [ "$QEMU_FORCE_DOCKER" = 1 ]; then
+        echo "ERROR: the RT1061 launcher needs a native build (./setup.sh)" >&2
+        exit 1
+    fi
+    if [ "$ui" = 1 ]; then set -- --ui "$@"; fi
+    exec python3 "$script_path/boards/mimxrt1061/launch.py" --qemu "$QEMU" --ui-port "$ui_port" "$@"
+fi
 if [ -n "$fs_mode" ]; then
     if [ "$machine" != diamond3 ] || [ "$ui" != 1 ] || [ -n "$stock_image" ]; then
         echo "ERROR: --fs needs diamond3 and --ui" >&2
