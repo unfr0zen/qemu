@@ -17,7 +17,11 @@ CPU held in reset. Add `--panel boe` to select the BOE strap instead of
 Tianma. The browser maps face clicks and wheel movements to the thermostat's
 touch-bar tap and swipe reports. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
 firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
-short GPT compare deadlines. Pass an explicit `-icount` to override it.
+short GPT compare deadlines. Browser firmware boots use shift 8 for the
+first 150 million instructions after power-on or software reset, then
+return to shift 4 for normal interaction. Pass an explicit `-icount` to
+override this timing. With configured zirconium 2.2-9 firmware, click the
+face once to wake the temperature dial when the display is asleep.
 
 Click **sound off** above the display to enable browser audio. The browser
 plays the frequency and duration programmed on FlexPWM1 output X0 using a
@@ -45,8 +49,9 @@ authenticates sector headers with an AES-CMAC key read from OCOTP.
 Virtual OCOTP starts blank when no snapshot is supplied. Guest-programmed
 bits survive resets within the QEMU process. NOR program and erase
 operations update the in-memory flash. The battery input defaults to 3768
-counts (3036 mV in the reference application). Other inputs default to ground, which
-the reference firmware reports as `PROTO_0`. To set a raw 12-bit sample,
+counts (3036 mV in the reference application). Browser firmware launches supply 1660
+counts on ADC1 input 15 and ADC2 input 1, which the guest reads as 24.56 V
+at the HVAC supply monitors. Other inputs default to ground. To set a raw 12-bit sample,
 use a machine property such as `adc2-input3=2048`. Each ADC has inputs
 0 through 15, and the result is scaled to the guest's selected resolution.
 

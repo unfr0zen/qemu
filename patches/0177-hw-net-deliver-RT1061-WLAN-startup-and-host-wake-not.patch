@@ -1,0 +1,78 @@
+From e300d571865e558faf177f408ac6f20b7bbc6979 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:04:28 -0500
+Subject: [PATCH] hw/net: deliver RT1061 WLAN startup and host-wake
+ notifications
+
+Expose the device clock request while the firmware-ready mailbox awaits acknowledgement. Route the radio host-wake signal to GPIO4_IO08 so the stock driver receives control replies.
+---
+ hw/arm/mimxrt1061.c | 8 +++++---
+ hw/net/bcm43341.c   | 5 +++--
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 0c1fe54..b9b39c4 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -1676,7 +1676,7 @@ static const TypeInfo mimxrt1061_ccm_type = {
+  * existing chip model stands in for it. WL_REG_ON is tied active here, so
+  * the radio is always out of reset.
+  */
+-static void mimxrt1061_init_wifi(DeviceState *armv7m)
++static void mimxrt1061_init_wifi(DeviceState *armv7m, qemu_irq host_wake)
+ {
+     SysBusDevice *usdhc = SYS_BUS_DEVICE(qdev_new(TYPE_IMX_USDHC));
+     DeviceState *card = qdev_new(TYPE_SDIO_CARD);
+@@ -1701,6 +1701,7 @@ static void mimxrt1061_init_wifi(DeviceState *armv7m)
+     qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(usdhc), "sd-bus"),
+                            &error_fatal);
+ 
++    qdev_connect_gpio_out_named(chip, "host-wake", 0, host_wake);
+     qdev_connect_gpio_out_named(chip, "card-int", 0,
+                                 qdev_get_gpio_in_named(card, "card-int", 0));
+ 
+@@ -1773,7 +1774,7 @@ static void mimxrt1061_init(MachineState *machine)
+     Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(machine);
+     MemoryRegion *memory = get_system_memory();
+     DeviceState *armv7m, *ccm, *board;
+-    qemu_irq touch_irq = NULL;
++    qemu_irq touch_irq = NULL, wifi_irq = NULL;
+     SysBusDevice *dbi, *edma;
+     Clock *cpuclk;
+     uint32_t vector = 0;
+@@ -1883,6 +1884,7 @@ static void mimxrt1061_init(MachineState *machine)
+         sysbus_connect_irq(dev, 0, qdev_get_gpio_in(armv7m, 80 + i * 2));
+         sysbus_connect_irq(dev, 1, qdev_get_gpio_in(armv7m, 81 + i * 2));
+         if (i == 3) {
++            wifi_irq = qdev_get_gpio_in(gpio, 8);
+             touch_irq = qdev_get_gpio_in(gpio, 29);
+             s->te_line = qdev_get_gpio_in(gpio, TE_GPIO_PIN);
+         }
+@@ -1924,7 +1926,7 @@ static void mimxrt1061_init(MachineState *machine)
+                           s, "mimxrt1061.tmr3", 0x4000);
+     memory_region_add_subregion(memory, 0x401e4000, &s->quadtimer);
+ 
+-    mimxrt1061_init_wifi(armv7m);
++    mimxrt1061_init_wifi(armv7m, wifi_irq);
+ 
+     ccm = qdev_new(TYPE_MIMXRT1061_CCM);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(ccm), &error_fatal);
+diff --git a/hw/net/bcm43341.c b/hw/net/bcm43341.c
+index b0632b7..e190eae 100644
+--- a/hw/net/bcm43341.c
++++ b/hw/net/bcm43341.c
+@@ -1697,8 +1697,9 @@ static uint8_t bcm_f1_reg(BCM43341State *s, uint32_t addr, uint8_t val,
+     val = s->f1[r];
+     switch (addr) {
+     case F1_CHIPCLKCSR:
+-        /* Clocks come up the moment anything asks for them. */
+-        if (val & CLKCSR_REQ) {
++        /* WLAN firmware requests the high-speed clock during host bring-up. */
++        if ((val & CLKCSR_REQ) ||
++            (s->fw_running && (s->tohost_mbdata & HMB_DATA_FWREADY))) {
+             val |= CLKCSR_AVAIL;
+         }
+         break;
+-- 
+2.54.0 (Apple Git-157)
+

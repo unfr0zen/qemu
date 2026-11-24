@@ -81,6 +81,9 @@ def main():
         ap.error("--flash is required for firmware boot")
 
     machine = f"mimxrt1061,panel={args.panel}"
+    if args.ui and args.flash:
+        # The installed thermostat has 24 V at both HVAC supply monitors.
+        machine += ",adc1-input15=1660,adc2-input1=1660"
     if args.ocotp:
         machine += ",ocotp=" + str(Path(args.ocotp).resolve()).replace(",", ",,")
     command = [args.qemu, "-M", machine]
@@ -88,7 +91,11 @@ def main():
         command.extend(["-kernel", args.flash])
         # Firmware programs GPT compares only a few 32 kHz ticks ahead.
         if "-icount" not in extra:
-            command.extend(["-icount", "shift=4,align=off,sleep=on"])
+            timing = "shift=4,align=off,sleep=on"
+            if args.ui:
+                # Cover the firmware's 32-second startup at the faster rate.
+                timing += ",startup-shift=8,startup-insns=150000000"
+            command.extend(["-icount", timing])
     command += extra
     if args.ui:
         return launch_ui(command, args.ui_port)

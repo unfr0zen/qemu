@@ -1,0 +1,234 @@
+From eb8a28f1ff824c058c7d3d30bd99bacb5da012ec Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:16:32 -0500
+Subject: [PATCH] accel/tcg: support a bounded startup icount shift
+
+Allow a fixed virtual clock to cover device startup deadlines at a higher shift, then resume its normal rate. Cap each CPU budget at the transition to preserve timer deadlines. Restart the interval at system reset and migrate its origin with the instruction clock.
+---
+ accel/tcg/icount-common.c            | 67 +++++++++++++++++++++++++++-
+ include/system/cpu-timers-internal.h |  2 +
+ qemu-options.hx                      | 10 ++++-
+ system/cpu-timers.c                  | 18 ++++++++
+ system/vl.c                          |  6 +++
+ 5 files changed, 100 insertions(+), 3 deletions(-)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c00..d18b26b 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -34,6 +34,7 @@
+ #include "qemu/seqlock.h"
+ #include "system/replay.h"
+ #include "system/runstate.h"
++#include "system/reset.h"
+ #include "hw/core/cpu.h"
+ #include "exec/icount.h"
+ #include "system/cpu-timers-internal.h"
+@@ -48,6 +49,11 @@ static bool icount_sleep = true;
+ /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
+ #define MAX_ICOUNT_SHIFT 10
+ 
++/* Fixed-shift startup interval, in retired instructions. */
++static int64_t startup_insns;
++static unsigned startup_shift;
++static int64_t startup_extra_ns;
++
+ bool icount_align_option;
+ 
+ /* Do not count executed instructions */
+@@ -120,10 +126,36 @@ static int64_t icount_get_raw_locked(void)
+     return qatomic_read(&timers_state.qemu_icount);
+ }
+ 
++static int64_t startup_elapsed(int64_t raw)
++{
++    return raw - qatomic_read(&timers_state.icount_startup_base);
++}
++
++static void icount_startup_reset(void *opaque)
++{
++    int64_t raw, bias;
++
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    raw = icount_get_raw_locked();
++    /* Carry completed startup time forward before beginning the next run. */
++    bias = MIN(startup_elapsed(raw), startup_insns) * startup_extra_ns;
++    qatomic_set(&timers_state.qemu_icount_bias,
++                timers_state.qemu_icount_bias + bias);
++    qatomic_set(&timers_state.icount_startup_base, raw);
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++}
++
+ static int64_t icount_get_locked(void)
+ {
+     int64_t icount = icount_get_raw_locked();
+-    return qatomic_read(&timers_state.qemu_icount_bias) + icount_to_ns(icount);
++    int64_t ns = icount_to_ns(icount);
++
++    if (startup_insns) {
++        ns += MIN(startup_elapsed(icount), startup_insns) * startup_extra_ns;
++    }
++    return qatomic_read(&timers_state.qemu_icount_bias) + ns;
+ }
+ 
+ int64_t icount_get_raw(void)
+@@ -225,6 +257,16 @@ static void icount_adjust_vm(void *opaque)
+ int64_t icount_round(int64_t count)
+ {
+     int shift = qatomic_read(&timers_state.icount_time_shift);
++
++    if (startup_insns) {
++        int64_t raw = qatomic_read(&timers_state.qemu_icount);
++        int64_t left = startup_insns - startup_elapsed(raw);
++
++        if (left > 0) {
++            /* End the vCPU budget at the boundary and recalculate there. */
++            return MIN(left, DIV_ROUND_UP(count, 1 << startup_shift));
++        }
++    }
+     return (count + (1 << shift) - 1) >> shift;
+ }
+ 
+@@ -420,8 +462,15 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+     const char *option = qemu_opt_get(opts, "shift");
+     bool sleep = qemu_opt_get_bool(opts, "sleep", true);
+     bool align = qemu_opt_get_bool(opts, "align", false);
++    bool startup = qemu_opt_get(opts, "startup-shift") ||
++                   qemu_opt_get(opts, "startup-insns");
+     long time_shift = -1;
+ 
++    if (startup && (!option || align || !strcmp(option, "auto"))) {
++        error_setg(errp, "icount startup requires a fixed shift and align=off");
++        return false;
++    }
++
+     if (!option) {
+         if (qemu_opt_get(opts, "align") != NULL) {
+             error_setg(errp, "Please specify shift option when using align");
+@@ -449,6 +498,22 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+         return false;
+     }
+ 
++    if (startup) {
++        uint64_t shift = qemu_opt_get_number(opts, "startup-shift", 0);
++        uint64_t insns = qemu_opt_get_number(opts, "startup-insns", 0);
++
++        if (shift <= time_shift || shift > MAX_ICOUNT_SHIFT ||
++            !insns || insns > (INT64_MAX >> shift)) {
++            error_setg(errp, "invalid icount startup-shift or startup-insns");
++            return false;
++        }
++        qemu_register_reset_nosnapshotload(icount_startup_reset, NULL);
++        timers_state.icount_startup_enabled = true;
++        startup_shift = shift;
++        startup_insns = insns;
++        startup_extra_ns = (1 << shift) - (1 << time_shift);
++    }
++
+     icount_sleep = sleep;
+     if (icount_sleep) {
+         timers_state.icount_warp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL_RT,
+diff --git a/include/system/cpu-timers-internal.h b/include/system/cpu-timers-internal.h
+index 8c262ce..f1d242c 100644
+--- a/include/system/cpu-timers-internal.h
++++ b/include/system/cpu-timers-internal.h
+@@ -43,6 +43,8 @@ typedef struct TimersState {
+ 
+     /* Conversion factor from emulated instructions to virtual clock ticks.  */
+     int16_t icount_time_shift;
++    bool icount_startup_enabled;
++    int64_t icount_startup_base;
+     /* Icount delta used for shift auto adjust. */
+     int64_t last_delta;
+ 
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 21972f8..0c0301e 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -5224,13 +5224,13 @@ SRST
+ ERST
+ 
+ DEF("icount", HAS_ARG, QEMU_OPTION_icount, \
+-    "-icount [shift=N|auto][,align=on|off][,sleep=on|off][,rr=record|replay,rrfile=<filename>[,rrsnapshot=<snapshot>]]\n" \
++    "-icount [shift=N|auto][,align=on|off][,sleep=on|off][,startup-shift=M,startup-insns=I][,rr=record|replay,rrfile=<filename>[,rrsnapshot=<snapshot>]]\n" \
+     "                enable virtual instruction counter with 2^N clock ticks per\n" \
+     "                instruction, enable aligning the host and virtual clocks\n" \
+     "                or disable real time cpu sleeping, and optionally enable\n" \
+     "                record-and-replay mode\n", QEMU_ARCH_ALL)
+ SRST
+-``-icount [shift=N|auto][,align=on|off][,sleep=on|off][,rr=record|replay,rrfile=filename[,rrsnapshot=snapshot]]``
++``-icount [shift=N|auto][,align=on|off][,sleep=on|off][,startup-shift=M,startup-insns=I][,rr=record|replay,rrfile=filename[,rrsnapshot=snapshot]]``
+     Enable virtual instruction counter. The virtual cpu will execute one
+     instruction every 2^N ns of virtual time. If ``auto`` is specified
+     then the virtual cpu speed will be automatically adjusted to keep
+@@ -5252,6 +5252,12 @@ SRST
+     ``sleep=off`` cannot be used together with either ``shift=auto``
+     or ``align=on``.
+ 
++    With a fixed shift and ``align=off``, the optional pair
++    ``startup-shift=M,startup-insns=I`` runs the first I instructions after
++    each system reset at 2^M nanoseconds per instruction, then resumes the normal shift
++    without discontinuity in virtual time. M must exceed the normal shift.
++    Use the same settings when replaying or restoring the machine.
++
+     ``align=on`` will activate the delay algorithm which will try to
+     synchronise the host clock and the virtual clock. The goal is to
+     have a guest running at the real frequency imposed by the shift
+diff --git a/system/cpu-timers.c b/system/cpu-timers.c
+index 9919b46..be016ff 100644
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -184,6 +184,23 @@ static const VMStateDescription icount_vmstate_adjust_timers = {
+     }
+ };
+ 
++static bool icount_startup_needed(void *opaque)
++{
++    TimersState *s = opaque;
++    return s->icount_startup_enabled;
++}
++
++static const VMStateDescription icount_vmstate_startup = {
++    .name = "timer/icount/startup",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = icount_startup_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_INT64(icount_startup_base, TimersState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription icount_vmstate_shift = {
+     .name = "timer/icount/shift",
+     .version_id = 2,
+@@ -213,6 +230,7 @@ static const VMStateDescription icount_vmstate_timers = {
+         &icount_vmstate_warp_timer,
+         &icount_vmstate_adjust_timers,
+         &icount_vmstate_shift,
++        &icount_vmstate_startup,
+         NULL
+     }
+ };
+diff --git a/system/vl.c b/system/vl.c
+index 246623b..0bfd286 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -441,6 +441,12 @@ static QemuOptsList qemu_icount_opts = {
+         {
+             .name = "shift",
+             .type = QEMU_OPT_STRING,
++        }, {
++            .name = "startup-shift",
++            .type = QEMU_OPT_NUMBER,
++        }, {
++            .name = "startup-insns",
++            .type = QEMU_OPT_NUMBER,
+         }, {
+             .name = "align",
+             .type = QEMU_OPT_BOOL,
+-- 
+2.54.0 (Apple Git-157)
+

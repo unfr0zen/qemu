@@ -1,0 +1,118 @@
+From 9c996fd42b52be7fb70838d48d45876026d9e3a5 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:11:35 -0500
+Subject: [PATCH] hw/arm: model RT1061 test-load PWM run state
+
+Instantiate FlexPWM2 for the load measurement circuit. The driver reads RUN before stopping submodule 3 and completing its measurement. Keep the piezo connection on FlexPWM1 only.
+---
+ hw/arm/mimxrt1061.c | 46 ++++++++++++++++++++++++++++-----------------
+ 1 file changed, 29 insertions(+), 17 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index b9b39c4..388ac21 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -201,6 +201,13 @@ typedef struct Mimxrt1061ADC {
+     uint32_t input[16];
+ } Mimxrt1061ADC;
+ 
++typedef struct Mimxrt1061PWM {
++    MemoryRegion iomem;
++    uint16_t regs[0x196 / 2];
++    uint32_t hz;
++    qemu_irq piezo;
++} Mimxrt1061PWM;
++
+ typedef struct Mimxrt1061MachineState {
+     MachineState parent_obj;
+     ARMv7MState armv7m;
+@@ -211,10 +218,7 @@ typedef struct Mimxrt1061MachineState {
+     MemoryRegion ocram;
+     MemoryRegion adc_etc;
+     uint32_t etc_regs[0x150 / 4];
+-    MemoryRegion pwm1;
+-    uint16_t pwm_regs[0x196 / 2];
+-    uint32_t pwm_hz;
+-    qemu_irq piezo;
++    Mimxrt1061PWM pwm[2];
+     MemoryRegion quadtimer;
+     uint16_t qtmr_regs[0x80 / 2];
+     qemu_irq te_line;
+@@ -923,16 +927,16 @@ static const MemoryRegionOps mimxrt1061_etc_ops = {
+ /* The piezo is wired to FlexPWM1 submodule 0 output X. */
+ static uint64_t mimxrt1061_pwm_read(void *opaque, hwaddr off, unsigned size)
+ {
+-    Mimxrt1061MachineState *s = opaque;
++    Mimxrt1061PWM *s = opaque;
+ 
+-    return s->pwm_regs[off / 2];
++    return s->regs[off / 2];
+ }
+ 
+ static void mimxrt1061_pwm_write(void *opaque, hwaddr off, uint64_t value,
+                                  unsigned size)
+ {
+-    Mimxrt1061MachineState *s = opaque;
+-    uint16_t *reg = s->pwm_regs;
++    Mimxrt1061PWM *s = opaque;
++    uint16_t *reg = s->regs;
+ 
+     if (off == PWM_FSTS) {
+         reg[off / 2] &= ~(value & 0xf);
+@@ -947,7 +951,7 @@ static void mimxrt1061_pwm_write(void *opaque, hwaddr off, uint64_t value,
+             uint16_t edge = reg[PWM_VAL0 / 2] - init;
+             unsigned prescale = extract32(reg[PWM_CTRL / 2], 4, 3);
+ 
+-            s->pwm_hz = edge < last ?
++            s->hz = edge < last ?
+                 (IPG_CLOCK_HZ >> prescale) / (last + 1) : 0;
+         }
+         reg[off / 2] &= ~0xff; /* LDOK consumed, CLDOK is write-only */
+@@ -959,7 +963,7 @@ static void mimxrt1061_pwm_write(void *opaque, hwaddr off, uint64_t value,
+                        !(reg[PWM_MASK / 2] & BIT(0)) &&
+                        !(reg[PWM_CTRL2 / 2] & 3);
+ 
+-        qemu_set_irq(s->piezo, enabled ? s->pwm_hz : 0);
++        qemu_set_irq(s->piezo, enabled ? s->hz : 0);
+     }
+ }
+ 
+@@ -1554,9 +1558,11 @@ static void mimxrt1061_reset(void *opaque)
+     memcpy(s->fuse_shadows, s->fuses, sizeof(s->fuses));
+     memset(s->analog_regs, 0, sizeof(s->analog_regs));
+     memset(s->etc_regs, 0, sizeof(s->etc_regs));
+-    memset(s->pwm_regs, 0, sizeof(s->pwm_regs));
+-    s->pwm_hz = 0;
+-    qemu_set_irq(s->piezo, 0);
++    for (int i = 0; i < ARRAY_SIZE(s->pwm); i++) {
++        memset(s->pwm[i].regs, 0, sizeof(s->pwm[i].regs));
++        s->pwm[i].hz = 0;
++        qemu_set_irq(s->pwm[i].piezo, 0);
++    }
+     memset(s->qtmr_regs, 0, sizeof(s->qtmr_regs));
+     memset(s->ccm_regs, 0, sizeof(s->ccm_regs));
+     memset(s->dcdc_regs, 0, sizeof(s->dcdc_regs));
+@@ -1897,10 +1903,16 @@ static void mimxrt1061_init(MachineState *machine)
+     board = qdev_new(TYPE_FLINTSTONE_BOARD);
+     qdev_realize_and_unref(board, NULL, &error_fatal);
+ 
+-    s->piezo = qdev_get_gpio_in_named(board, FLINTSTONE_BOARD_BEEPER, 0);
+-    memory_region_init_io(&s->pwm1, OBJECT(s), &mimxrt1061_pwm_ops,
+-                          s, "mimxrt1061.pwm1", sizeof(s->pwm_regs));
+-    memory_region_add_subregion(memory, 0x403dc000, &s->pwm1);
++    s->pwm[0].piezo = qdev_get_gpio_in_named(board, FLINTSTONE_BOARD_BEEPER, 0);
++    for (int i = 0; i < ARRAY_SIZE(s->pwm); i++) {
++        Mimxrt1061PWM *pwm = &s->pwm[i];
++        g_autofree char *name = g_strdup_printf("mimxrt1061.pwm%d", i + 1);
++
++        memory_region_init_io(&pwm->iomem, OBJECT(s), &mimxrt1061_pwm_ops,
++                              pwm, name, sizeof(pwm->regs));
++        memory_region_add_subregion(memory, 0x403dc000 + i * 0x4000,
++                                    &pwm->iomem);
++    }
+ 
+     dbi = SYS_BUS_DEVICE(qdev_new("rt1061-dbi"));
+     sysbus_realize_and_unref(dbi, &error_fatal);
+-- 
+2.54.0 (Apple Git-157)
+

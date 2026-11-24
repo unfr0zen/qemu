@@ -38,7 +38,7 @@ class Mimxrt1061BootTests(unittest.TestCase):
         image.extend(bytes(0x100))
         return image
 
-    def boot(self, image, ocotp=None):
+    def boot(self, image, ocotp=None, extra=()):
         with tempfile.TemporaryDirectory() as directory:
             flash = Path(directory) / "flash.bin"
             flash.write_bytes(image)
@@ -50,7 +50,7 @@ class Mimxrt1061BootTests(unittest.TestCase):
             result = subprocess.run(
                 [QEMU, "-M", machine, "-kernel", str(flash),
                  "-display", "none", "-monitor", "none", "-serial", "stdio",
-                 "-semihosting-config", "enable=on,target=native"],
+                 "-semihosting-config", "enable=on,target=native", *extra],
                 capture_output=True, stdin=subprocess.DEVNULL, timeout=10,
             )
             self.assertEqual(flash.read_bytes(), image)
@@ -60,6 +60,21 @@ class Mimxrt1061BootTests(unittest.TestCase):
         result = self.boot(self.flash_image())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"X")
+
+    def test_startup_timing_returns_to_normal_shift(self):
+        image = self.flash_image()
+        # Read the 32 kHz GPT around two identical 2M-instruction loops.
+        # Send each elapsed 16-bit count on LPUART1, then exit.
+        code = bytes.fromhex("0b4c40f2013020600a4d4ff40020a8610226636a084a013afdd1"
+                             "606ac01a2877000a2877013ef4d118200449abbe000000c01e40"
+                             "0040184040420f0026000200")
+        image[0x1600:0x1600 + len(code)] = code
+        timing = "shift=4,startup-shift=8,startup-insns=1000000,sleep=off"
+        result = self.boot(image, extra=["-icount", timing])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = struct.unpack("<HH", result.stdout)
+        self.assertAlmostEqual(first, 8913, delta=2)  # 272 ms, spans boundary
+        self.assertAlmostEqual(second, 1049, delta=2)  # 32 ms at shift 4
 
     def test_reject_ivt_pointing_into_trailer(self):
         image = self.flash_image()
@@ -293,6 +308,17 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             self.assertEqual([int(e[2]) for e in tones],
                              [0, 2000, 3000, 0, 3000, 0, 2000, 0])
             self.assertEqual(int(tones[2][3]) - int(tones[1][3]), 3000)
+
+    def test_power_monitor_pwm_run_and_stop(self):
+        with self.machine("tianma", board_log=True) as root:
+            mctrl = 0x403e0188
+            self.write(mctrl, 0x808, "w")  # load and start submodule 3
+            self.assertEqual(int(self.command(f"readw {mctrl:#x}")[1], 16), 0x800)
+            self.write(mctrl, 0, "w")
+            self.assertEqual(int(self.command(f"readw {mctrl:#x}")[1], 16), 0)
+            tones = [line.split()[2] for line in (root / "board.log").read_text().splitlines()
+                     if line.startswith("BEEPER o ")]
+            self.assertEqual(tones, ["0"])
 
     def test_usdhc_clock_and_sdio_command(self):
         with self.machine("tianma"):
