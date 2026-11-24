@@ -30,7 +30,7 @@
   html, body { margin: 0; }
   /* The wheel over the device turns the ring and over the console scrolls
      it; the page stays put under either. */
-  html:has(#device:not(.rt1061):hover, #term:hover), html.wheel-lock { overflow: hidden; }
+  html:has(#device:hover, #term:hover), html.wheel-lock { overflow: hidden; }
   body {
     min-height: 100vh;
     background: radial-gradient(ellipse at 30% 15%, #67686d 0%, var(--bg) 45%, var(--bg-2) 100%);
@@ -106,9 +106,8 @@
   /* The housing follows the face selected by /config. */
   svg.device:not(.onyx) .onyx, svg.device.onyx .steel,
   svg.device:not(.rt1061) .rt1061, svg.device.rt1061 .steel { display: none; }
-  body.rt1061 .panels, body.rt1061 #sound, body.rt1061 .hint,
-  svg.device.rt1061 #marks, svg.device.rt1061 #button { display: none; }
-  svg.device.rt1061 #knob { cursor: default; }
+  body.rt1061 .panels, body.rt1061 #sound,
+  svg.device.rt1061 #marks { display: none; }
   svg.device.rt1061 #screenUnavailable { fill: #e4e7e8; }
   /* The E's frosted cover scatters the panel's light a little. */
   svg.device.onyx #screenCanvas { filter: blur(.5px); }
@@ -718,7 +717,7 @@
   const DETENT = 2 * Math.PI / STEPS;
   let acc = 0;
   knob.addEventListener("pointerdown", (e) => {
-    if (rt1061 || e.target.closest("#button")) return;
+    if (e.target.closest("#button")) return;
     dragging = angleAt(e);
     acc = 0;
     knob.setPointerCapture(e.pointerId);
@@ -755,8 +754,7 @@
     document.documentElement.classList.remove("wheel-lock");
   }
   window.addEventListener("wheel", (e) => {
-    if (!$("term").contains(e.target) &&
-        (rt1061 || !$("device").contains(e.target))) return;
+    if (!$("term").contains(e.target) && !$("device").contains(e.target)) return;
     document.documentElement.classList.add("wheel-lock");
     clearTimeout(wheelLockTimer);
     wheelLockTimer = setTimeout(wheelUnlock, 1000);
@@ -765,7 +763,6 @@
     $(id).addEventListener("pointerleave", wheelUnlock);
   }
   $("device").addEventListener("wheel", (e) => {
-    if (rt1061) return;
     e.preventDefault();
     scrollAcc += e.deltaMode === 0 ? e.deltaY : e.deltaY * SCROLL_PX;
     const steps = Math.trunc(scrollAcc / SCROLL_PX);
@@ -792,13 +789,11 @@
   btn.addEventListener("pointerup", release);
   btn.addEventListener("pointercancel", release);
   $("device").addEventListener("keydown", (e) => {
-    if (rt1061) return;
     if (e.key === "ArrowRight" || e.key === "ArrowUp") { e.preventDefault(); turn(1); }
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") { e.preventDefault(); turn(-1); }
     if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); press(); }
   });
   $("device").addEventListener("keyup", (e) => {
-    if (rt1061) return;
     if (e.key === " " || e.key === "Enter") { e.preventDefault(); release(); }
   });
   window.addEventListener("blur", release);
@@ -816,7 +811,6 @@
     document.body.classList.toggle("rt1061", rt1061);
     $("device").classList.toggle("rt1061", rt1061);
     if (rt1061) {
-      $("device").removeAttribute("tabindex");
       $("screenCircle").setAttribute("r", 158);
       $("screenPlaceholder").setAttribute("fill", "none");
       document.querySelector(".logs .tip").textContent = "LPUART1 · click to type";

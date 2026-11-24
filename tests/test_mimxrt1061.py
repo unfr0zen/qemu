@@ -146,7 +146,7 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
     def test_panel_straps_and_dma_scanout(self):
         for panel in ("tianma", "boe"):
             with self.subTest(panel=panel), self.machine(panel) as root:
-                self.assertEqual(self.read(0x401c4008), 1 << 26 if panel == "tianma" else 0)
+                self.assertEqual(bool(self.read(0x401c4008) & (1 << 26)), panel == "tianma")
 
                 self.write(0x402f002c, 0xb0000011)  # SEMC BR7
                 self.write(0x402f0080, 0x61)        # 16-bit DBI
@@ -260,6 +260,55 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             command(0x20, 0x1f00)
             self.assertEqual(self.read(0x60001f00), 0x44434241)
             self.assertEqual((root / "flash.bin").read_bytes(), flash)
+
+    def test_quadtimer_waits_for_external_edges(self):
+        with self.machine("tianma"):
+            base = 0x401e4000
+            self.write(base + 0x06, 123, "w")          # LOAD
+            self.write(base + 0x0c, 6 << 13, "w")     # triggered counter
+            self.write(base + 0x0e, 2, "w")           # priming pulse
+            self.command("clock_step 1000000")
+            self.assertEqual(int(self.command(f"readw {base + 0x0a:#x}")[1], 16), 123)
+
+    def test_hci_name_exceeds_rx_fifo(self):
+        with self.machine("tianma"):
+            uart = 0x4018c000
+            self.write(uart + 0x18, 0xc0000)
+            for byte in (1, 0x14, 0x0c, 0):
+                self.write(uart + 0x1c, byte, "b")
+            response = bytes(self.read(uart + 0x1c) for _ in range(255))
+            self.assertEqual(response[:7], bytes.fromhex("04 0e fc 01 14 0c 00"))
+            self.assertEqual(response[7:].rstrip(b"\0"), b"BCM43013A0")
+            self.assertEqual(self.read(uart + 0x1c), 1 << 12)
+
+    def test_paired_adc_trigger(self):
+        with self.machine("tianma"):
+            etc = 0x403b0000
+            self.write(0x400c8044, 2 << 2)  # ADC2, 12-bit samples
+            self.write(etc, 0x11)
+            self.write(etc + 0x18, 0x2010)
+            self.write(etc + 0xb0, 1 << 16)  # group 4 follows group 0
+            self.write(etc + 0xb8, 0x4013)   # ADC2 input 3
+            self.write(etc + 0x10, 0x11)
+            self.assertEqual(self.read(etc + 4), 0x100001)
+            self.assertEqual(self.read(etc + 0xc8), 2048)
+            self.write(etc + 4, 0x100001)
+            self.assertEqual(self.read(etc + 4), 0)
+
+    def test_wheel_report(self):
+        with self.machine("tianma"):
+            prop = {"path": "/machine", "property": "wheel-position"}
+            self.monitor("qom-set", **prop, value=-3)
+            self.assertEqual(self.monitor("qom-get", **prop), -3)
+            self.assertFalse(self.read(0x401c4008) & (1 << 29))
+            i2c = 0x403fc000
+            self.write(i2c + 0x10, 1)
+            for word in (0x410, 0, 0x411, 0x113, 0x200):
+                self.write(i2c + 0x60, word)
+            report = bytes(self.read(i2c + 0x70) for _ in range(20))
+            self.assertEqual(report[8], 1)
+            self.assertEqual(int.from_bytes(report[18:], "little", signed=True), -3)
+            self.assertTrue(self.read(0x401c4008) & (1 << 29))
 
     def test_i2c_dma_request(self):
         with self.machine("tianma"):

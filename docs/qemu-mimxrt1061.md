@@ -12,7 +12,10 @@ Add `--ui` for the browser display and LPUART1 console at
 `http://127.0.0.1:8075`. Run `./run.sh --mimxrt1061 --ui` to preview
 the charcoal housing and 2.7-inch, 320 × 240 landscape display with the
 CPU held in reset. Add `--panel boe` to select the BOE strap instead of
-Tianma. Direct QEMU launches use `-M mimxrt1061,panel=boe`.
+Tianma. Click the face to press the button and scroll over the ring to turn
+the wheel. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
+firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
+short GPT compare deadlines. Pass an explicit `-icount` to override it.
 
 LPUART1 is the console. Use Ctrl-A X to quit. For instruction tracing, add
 `-d in_asm,guest_errors -D rt1061.log`. For GDB, add `-S -gdb tcp::1234`.
@@ -35,7 +38,8 @@ authenticates sector headers with an AES-CMAC key read from OCOTP.
 
 Virtual OCOTP starts blank when no snapshot is supplied. Guest-programmed
 bits survive resets within the QEMU process. NOR program and erase
-operations update the in-memory flash. ADC inputs default to ground, which
+operations update the in-memory flash. The battery input defaults to 3768
+counts (3036 mV in the reference application). Other inputs default to ground, which
 the reference firmware reports as `PROTO_0`. To set a raw 12-bit sample,
 use a machine property such as `adc2-input3=2048`. Each ADC has inputs
 0 through 15, and the result is scaled to the guest's selected resolution.
@@ -45,11 +49,11 @@ selects Tianma when high and BOE when low. LPUART3 provides Broadcom BLE
 HCI setup responses, or accepts a second QEMU serial backend for an
 external controller.
 
-DMAMUX routes LPI2C requests to eDMA and supports always-on requests for
-memory and display transfers. LPI2C3 exposes a basic power-controller
-register model at address `0x36`. LPI2C4 exposes the touch controller probe
-at address `0x08`. Set `adc2-input0=3800` on the machine to present a raw
-battery sample of about 3.06 V to the reference firmware.
+DMAMUX routes LPI2C and UART receive requests to eDMA and supports
+always-on requests for memory and display transfers. LPI2C3 exposes power
+registers at `0x36`, temperature and humidity samples at `0x70`, and
+ambient-light registers at `0x39`. LPI2C4 exposes button and wheel reports
+at `0x08` and signals pending reports on GPIO4 pin 29.
 
-BLE commissioning, touch firmware and gestures, Soli ranging, and
+BLE commissioning, touch firmware programming, Soli ranging, and
 analog battery and load-switch behavior require further modeling.

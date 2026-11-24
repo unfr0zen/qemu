@@ -39,7 +39,8 @@ def launch_ui(command, port):
         ]
         ui_command = [
             sys.executable, str(ROOT / "ui/ui.py"), "--face", "rt1061",
-            "--name", "Nest RT1061", "--board", str(board), "--qmp", str(qmp),
+            "--name", "Nest RT1061", "--pins", "button=HU-BUTTON",
+            "--board", str(board), "--qmp", str(qmp),
             "--console", str(console), "--screen-file", str(run / "screen.ppm"),
             "--screen-period", "0.035", "--port", str(port), "--echo-console",
         ]
@@ -85,6 +86,9 @@ def main():
     command = [args.qemu, "-M", machine]
     if args.flash:
         command.extend(["-kernel", args.flash])
+        # Firmware programs GPT compares only a few 32 kHz ticks ahead.
+        if "-icount" not in extra:
+            command.extend(["-icount", "shift=4,align=off,sleep=on"])
     command += extra
     if args.ui:
         return launch_ui(command, args.ui_port)

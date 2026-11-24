@@ -1,0 +1,703 @@
+From e98ba863c9199f4380758077000b6c6e91ddc2b0 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 12:10:28 -0500
+Subject: [PATCH] hw/arm: model RT1061 controller sampling, touch and HCI
+ bring-up
+
+---
+ hw/arm/mimxrt1061.c   | 200 ++++++++++++++++++++++++++++++++----------
+ hw/dma/rt1061_edma.c  |  10 ++-
+ hw/i2c/rt1061_lpi2c.c | 196 ++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 356 insertions(+), 50 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index eb0af6f..37e97cf 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -110,6 +110,8 @@
+ #define ADC_ADCO     BIT(6)
+ #define ADC_DISABLED 0x1f
+ 
++#define UART_BAUD     0x10
++#define UART_RDMAE    BIT(21)
+ #define UART_GLOBAL   0x08
+ #define UART_STAT     0x14
+ #define UART_CTRL     0x18
+@@ -166,6 +168,7 @@ typedef struct Mimxrt1061DCP {
+ } Mimxrt1061DCP;
+ 
+ typedef struct Mimxrt1061UART {
++    qemu_irq rx_dma;
+     MemoryRegion iomem;
+     qemu_irq irq;
+     CharFrontend chr;
+@@ -174,7 +177,7 @@ typedef struct Mimxrt1061UART {
+     bool ble;
+     uint8_t hci_cmd[4 + 255];
+     unsigned int hci_len;
+-    uint8_t hci_event[6 + 65];
++    uint8_t hci_event[6 + 249];
+     unsigned int hci_sent;
+     unsigned int hci_event_len;
+     uint8_t hci_address[6];
+@@ -195,6 +198,8 @@ typedef struct Mimxrt1061MachineState {
+     Mimxrt1061DCP dcp;
+     MemoryRegion flash;
+     MemoryRegion ocram;
++    MemoryRegion adc_etc;
++    uint32_t etc_regs[0x150 / 4];
+     MemoryRegion quadtimer;
+     uint16_t qtmr_regs[0x80 / 2];
+     qemu_irq te_line;
+@@ -760,6 +765,15 @@ static void mimxrt1061_adc_update_irq(Mimxrt1061ADC *adc)
+     qemu_set_irq(adc->irq, (ready & enabled) != 0);
+ }
+ 
++static uint32_t mimxrt1061_adc_sample(Mimxrt1061ADC *adc, unsigned int channel)
++{
++    static const unsigned int shifts[] = { 4, 2, 0, 0 };
++    unsigned int mode = extract32(adc->regs[ADC_CFG / 4], 2, 2);
++
++    return channel < ARRAY_SIZE(adc->input) ?
++        MIN(adc->input[channel], 4095) >> shifts[mode] : 0;
++}
++
+ static uint64_t mimxrt1061_adc_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     Mimxrt1061ADC *adc = opaque;
+@@ -773,17 +787,11 @@ static uint64_t mimxrt1061_adc_read(void *opaque, hwaddr offset, unsigned size)
+      * makes progress instead of waiting forever.
+      */
+     if (offset == ADC_HS && !(adc->regs[ADC_CFG / 4] & ADC_ADTRG)) {
+-        static const unsigned int shifts[] = { 4, 2, 0, 0 };
+-        unsigned int mode = extract32(adc->regs[ADC_CFG / 4], 2, 2);
+-
+         for (int i = 0; i < 8; i++) {
+             unsigned int channel = adc->regs[i] & 0x1f;
+ 
+             if (channel != ADC_DISABLED) {
+-                uint32_t input = channel < ARRAY_SIZE(adc->input) ?
+-                    MIN(adc->input[channel], 4095) : 0;
+-
+-                adc->regs[(ADC_R0 / 4) + i] = input >> shifts[mode];
++                adc->regs[ADC_R0 / 4 + i] = mimxrt1061_adc_sample(adc, channel);
+                 adc->regs[ADC_HS / 4] |= BIT(i);
+             }
+         }
+@@ -809,12 +817,7 @@ static void mimxrt1061_adc_write(void *opaque, hwaddr offset, uint64_t value,
+         adc->regs[reg] = value;
+         adc->regs[ADC_HS / 4] &= ~BIT(reg);
+         if (channel != ADC_DISABLED && !(adc->regs[ADC_CFG / 4] & ADC_ADTRG)) {
+-            static const unsigned int shifts[] = { 4, 2, 0, 0 };
+-            unsigned int mode = extract32(adc->regs[ADC_CFG / 4], 2, 2);
+-            uint32_t input = channel < ARRAY_SIZE(adc->input) ?
+-                MIN(adc->input[channel], 4095) : 0;
+-
+-            adc->regs[(ADC_R0 / 4) + reg] = input >> shifts[mode];
++            adc->regs[ADC_R0 / 4 + reg] = mimxrt1061_adc_sample(adc, channel);
+             adc->regs[ADC_HS / 4] |= BIT(reg);
+         }
+         mimxrt1061_adc_update_irq(adc);
+@@ -834,31 +837,79 @@ static const MemoryRegionOps mimxrt1061_adc_ops = {
+     .valid = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
+-/*
+- * QuadTimer (TMR3). The reference firmware's piezo driver reads the channel
+- * counters (CNTR, offset 0x0a within each 0x20-byte channel) as a time base:
+- * channels 1 and 3 are cascaded into a 32-bit microsecond timestamp (CNTR of
+- * one channel as the low half, HOLD of another as the high half), and a
+- * channel is used as a one-shot delay for the start-up chime. Derive the
+- * counters from the virtual clock at a fixed rate so that fast back-to-back
+- * reads return the same value (the driver spins until two reads match) while
+- * the counters still advance in real time. Other registers read back as
+- * written.
+- */
+-#define QTMR_FREQ 1000000
++#define ETC_TRIG_BASE 0x10
++#define ETC_TRIG_STRIDE 0x28
+ 
+-static uint64_t mimxrt1061_qtmr_read(void *opaque, hwaddr offset, unsigned size)
++static void mimxrt1061_etc_sample(Mimxrt1061MachineState *s, unsigned group)
++{
++    unsigned int base = ETC_TRIG_BASE + group * ETC_TRIG_STRIDE;
++    uint32_t *trig = &s->etc_regs[base / 4];
++    unsigned int chain_len = 1 + extract32(trig[0], 8, 3);
++    Mimxrt1061ADC *adc = &s->adc[group / 4];
++
++    for (unsigned int i = 0; i < chain_len; i++) {
++        uint16_t chain = trig[2 + i / 2] >> ((i % 2) * 16);
++        unsigned int ie = extract32(chain, 13, 2);
++        uint32_t sample = mimxrt1061_adc_sample(adc, chain & 15);
++
++        trig[6 + i / 2] = deposit32(trig[6 + i / 2], (i % 2) * 16, 12, sample);
++        if (ie != 0) {
++            s->etc_regs[ie == 3 ? 2 : 1] |= BIT(group + (ie == 2 ? 16 : 0));
++        }
++    }
++}
++
++static uint64_t mimxrt1061_etc_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     Mimxrt1061MachineState *s = opaque;
+-    unsigned int reg = offset & 0x1f;
+ 
+-    if (reg == 0x0a || reg == 0x08) {
+-        uint64_t ticks = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+-                                  QTMR_FREQ, NANOSECONDS_PER_SECOND);
++    return s->etc_regs[offset / 4];
++}
++
++static void mimxrt1061_etc_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    uint32_t *reg = &s->etc_regs[offset / 4];
+ 
+-        /* CNTR holds the low half of the time base, HOLD the high half. */
+-        return reg == 0x08 ? (ticks >> 16) & 0xffff : ticks & 0xffff;
++    if (offset == 0 && (value & BIT(31))) {
++        memset(s->etc_regs, 0, sizeof(s->etc_regs));
++    }
++    if (offset == 4 || offset == 8) {
++        *reg &= ~value;
++        return;
++    }
++    *reg = value;
++    if (offset >= ETC_TRIG_BASE &&
++        (offset - ETC_TRIG_BASE) % ETC_TRIG_STRIDE == 0 &&
++        (value & (BIT(4) | BIT(0))) == (BIT(4) | BIT(0))) {
++        unsigned int group = (offset - ETC_TRIG_BASE) / ETC_TRIG_STRIDE;
++        unsigned int peer = group ^ 4;
++        unsigned int peer_reg = (ETC_TRIG_BASE + peer * ETC_TRIG_STRIDE) / 4;
++
++        *reg &= ~BIT(0);
++        if (s->etc_regs[0] & BIT(group)) {
++            mimxrt1061_etc_sample(s, group);
++            if ((s->etc_regs[0] & BIT(peer)) &&
++                (s->etc_regs[peer_reg] & BIT(16))) {
++                mimxrt1061_etc_sample(s, peer);
++            }
++        }
+     }
++}
++
++static const MemoryRegionOps mimxrt1061_etc_ops = {
++    .read = mimxrt1061_etc_read,
++    .write = mimxrt1061_etc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* Without comparator edges, the power monitor's cascaded counters stay idle. */
++static uint64_t mimxrt1061_qtmr_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
+     if (offset < sizeof(s->qtmr_regs)) {
+         return s->qtmr_regs[offset / 2];
+     }
+@@ -870,6 +921,12 @@ static void mimxrt1061_qtmr_write(void *opaque, hwaddr offset, uint64_t value,
+ {
+     Mimxrt1061MachineState *s = opaque;
+ 
++    /* The triggered down-counter reloads after the priming pulse. */
++    if ((offset & 0x1f) == 0x0e && offset < sizeof(s->qtmr_regs) &&
++        s->qtmr_regs[(offset - 2) / 2] >> 13 == 6 &&
++        ((s->qtmr_regs[offset / 2] ^ value) & BIT(1))) {
++        s->qtmr_regs[(offset - 4) / 2] = s->qtmr_regs[(offset - 8) / 2];
++    }
+     if (offset < sizeof(s->qtmr_regs)) {
+         s->qtmr_regs[offset / 2] = value;
+     }
+@@ -912,6 +969,8 @@ static uint32_t mimxrt1061_uart_status(Mimxrt1061UART *s)
+ 
+ static void mimxrt1061_uart_update_irq(Mimxrt1061UART *s)
+ {
++    qemu_set_irq(s->rx_dma, (s->regs[UART_BAUD / 4] & UART_RDMAE) &&
++                 (mimxrt1061_uart_status(s) & UART_RDRF));
+     /* The 3 status flags and their interrupt enables use the same bits. */
+     qemu_set_irq(s->irq, mimxrt1061_uart_status(s) & s->regs[UART_CTRL / 4]);
+ }
+@@ -940,11 +999,21 @@ static void mimxrt1061_ble_command(Mimxrt1061UART *s)
+     if (s->hci_sent < s->hci_event_len) {
+         return;
+     }
+-    memset(result, 0, 65);
++    memset(result, 0, sizeof(s->hci_event) - 6);
+     switch (op) {
+     case 0x0c03: /* HCI Reset */
+     case 0x0c01: /* Set Event Mask */
++    case 0x0c63: /* Set Event Mask Page 2 */
+     case 0x2001: /* LE Set Event Mask */
++    case 0x2029: /* LE Clear Resolving List */
++    case 0x202e: /* LE Set Resolvable Private Address Timeout */
++    case 0x202d: /* LE Set Address Resolution Enable */
++    case 0x2005: /* LE Set Random Address */
++    case 0x2006: /* LE Set Advertising Parameters */
++    case 0x2008: /* LE Set Advertising Data */
++    case 0x2009: /* LE Set Scan Response Data */
++    case 0x200a: /* LE Set Advertise Enable */
++    case 0xfc27: /* Write Sleep Mode */
+     case 0xfc18: /* Update UART Baud Rate */
+     case 0xfc2e: /* Download MiniDriver */
+     case 0xfc4c: /* Write RAM */
+@@ -957,6 +1026,10 @@ static void mimxrt1061_ble_command(Mimxrt1061UART *s)
+             result[0] = 0x12;
+         }
+         break;
++    case 0x0c14: /* Read Local Name */
++        memcpy(result + 1, "BCM43013A0", sizeof("BCM43013A0"));
++        len = 249;
++        break;
+     case 0x1001: /* Read Local Version Information */
+         result[1] = 9; /* Bluetooth 5.0 */
+         result[4] = 9;
+@@ -982,6 +1055,10 @@ static void mimxrt1061_ble_command(Mimxrt1061UART *s)
+         result[3] = 4;
+         len = 4;
+         break;
++    case 0x2018: /* LE Rand */
++        qemu_guest_getrandom_nofail(result + 1, 8);
++        len = 9;
++        break;
+     case 0x2003: /* LE Read Local Supported Features */
+     case 0x201c: /* LE Read Supported States */
+         len = 9;
+@@ -1120,11 +1197,22 @@ static void mimxrt1061_uart_write(void *opaque, hwaddr offset, uint64_t value,
+     }
+ }
+ 
++static bool mimxrt1061_uart_accepts(void *opaque, hwaddr addr, unsigned size,
++                                    bool is_write, MemTxAttrs attrs)
++{
++    return size == 4 || (addr == UART_DATA && size == 1);
++}
++
+ static const MemoryRegionOps mimxrt1061_uart_ops = {
+     .read = mimxrt1061_uart_read,
+     .write = mimxrt1061_uart_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+-    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .accepts = mimxrt1061_uart_accepts,
++    },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
+ };
+ 
+ static void mimxrt1061_dcp_reset(Mimxrt1061DCP *s)
+@@ -1399,6 +1487,8 @@ static void mimxrt1061_reset(void *opaque)
+     s->ocotp_read_data = 0;
+     memcpy(s->fuse_shadows, s->fuses, sizeof(s->fuses));
+     memset(s->analog_regs, 0, sizeof(s->analog_regs));
++    memset(s->etc_regs, 0, sizeof(s->etc_regs));
++    memset(s->qtmr_regs, 0, sizeof(s->qtmr_regs));
+     memset(s->ccm_regs, 0, sizeof(s->ccm_regs));
+     memset(s->dcdc_regs, 0, sizeof(s->dcdc_regs));
+     s->flexspi_rx_len = 0;
+@@ -1549,7 +1639,9 @@ static void mimxrt1061_init_wifi(DeviceState *armv7m)
+     qemu_set_irq(qdev_get_gpio_in_named(chip, "power", 0), 1);
+ }
+ 
+-static void mimxrt1061_init_i2c(DeviceState *armv7m, DeviceState *edma)
++static void mimxrt1061_init_i2c(MachineState *machine, DeviceState *armv7m,
++                                DeviceState *edma, DeviceState *board,
++                                qemu_irq touch_irq)
+ {
+     const unsigned int instances[] = { 1, 3, 4 };
+     const unsigned int mux_sources[] = { 17, 18, 82 };
+@@ -1569,8 +1661,16 @@ static void mimxrt1061_init_i2c(DeviceState *armv7m, DeviceState *edma)
+ 
+             if (instances[i] == 3) {
+                 i2c_slave_create_simple(i2c, "rt1061-power", 0x36);
++                i2c_slave_create_simple(i2c, "rt1061-shtc", 0x70);
++                i2c_slave_create_simple(i2c, "rt1061-als", 0x39);
+             } else {
+-                i2c_slave_create_simple(i2c, "rt1061-touch", 0x08);
++                DeviceState *touch = DEVICE(i2c_slave_create_simple(
++                    i2c, "rt1061-touch", 0x08));
++
++                qdev_connect_gpio_out(touch, 0, touch_irq);
++                qdev_connect_gpio_out(board, 0, qdev_get_gpio_in(touch, 0));
++                object_property_add_alias(OBJECT(machine), "wheel-position",
++                                          OBJECT(touch), "wheel-position");
+             }
+         }
+     }
+@@ -1602,7 +1702,8 @@ static void mimxrt1061_init(MachineState *machine)
+ {
+     Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(machine);
+     MemoryRegion *memory = get_system_memory();
+-    DeviceState *armv7m, *ccm;
++    DeviceState *armv7m, *ccm, *board;
++    qemu_irq touch_irq = NULL;
+     SysBusDevice *dbi, *edma;
+     Clock *cpuclk;
+     uint32_t vector = 0;
+@@ -1698,15 +1799,21 @@ static void mimxrt1061_init(MachineState *machine)
+ 
+         qdev_prop_set_bit(gpio, "has-upper-pin-irq", true);
+         qdev_prop_set_bit(gpio, "has-dr-aliases", true);
+-        if (i == 3 && !s->boe_panel) {
+-            /* High selects Tianma, low selects BOE. */
+-            qdev_prop_set_uint32(gpio, "reset-inputs", BIT(26));
++        if (i == 1) {
++            /* The two active-low peripheral interrupt inputs idle high. */
++            qdev_prop_set_uint32(gpio, "reset-inputs", BIT(26) | BIT(27));
++        }
++        if (i == 3) {
++            /* Touch IRQ is active low. Pin 26 selects Tianma when high. */
++            qdev_prop_set_uint32(gpio, "reset-inputs",
++                                 BIT(29) | (s->boe_panel ? 0 : BIT(26)));
+         }
+         sysbus_realize_and_unref(dev, &error_fatal);
+         sysbus_mmio_map(dev, 0, bases[i]);
+         sysbus_connect_irq(dev, 0, qdev_get_gpio_in(armv7m, 80 + i * 2));
+         sysbus_connect_irq(dev, 1, qdev_get_gpio_in(armv7m, 81 + i * 2));
+         if (i == 3) {
++            touch_irq = qdev_get_gpio_in(gpio, 29);
+             s->te_line = qdev_get_gpio_in(gpio, TE_GPIO_PIN);
+         }
+     }
+@@ -1715,8 +1822,8 @@ static void mimxrt1061_init(MachineState *machine)
+     timer_mod(&s->te_timer,
+               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TE_PERIOD_NS);
+ 
+-    qdev_realize_and_unref(qdev_new(TYPE_FLINTSTONE_BOARD), NULL,
+-                           &error_fatal);
++    board = qdev_new(TYPE_FLINTSTONE_BOARD);
++    qdev_realize_and_unref(board, NULL, &error_fatal);
+ 
+     dbi = SYS_BUS_DEVICE(qdev_new("rt1061-dbi"));
+     sysbus_realize_and_unref(dbi, &error_fatal);
+@@ -1731,8 +1838,13 @@ static void mimxrt1061_init(MachineState *machine)
+         sysbus_connect_irq(edma, i, qdev_get_gpio_in(armv7m, i));
+     }
+ 
+-    mimxrt1061_init_i2c(armv7m, DEVICE(edma));
++    s->uart[0].rx_dma = qdev_get_gpio_in_named(DEVICE(edma), "request", 3);
++    s->uart[1].rx_dma = qdev_get_gpio_in_named(DEVICE(edma), "request", 5);
++    mimxrt1061_init_i2c(machine, armv7m, DEVICE(edma), board, touch_irq);
+ 
++    memory_region_init_io(&s->adc_etc, OBJECT(s), &mimxrt1061_etc_ops, s,
++                          "mimxrt1061.adc-etc", sizeof(s->etc_regs));
++    memory_region_add_subregion(memory, 0x403b0000, &s->adc_etc);
+     memory_region_init_io(&s->quadtimer, OBJECT(s), &mimxrt1061_qtmr_ops,
+                           s, "mimxrt1061.tmr3", 0x4000);
+     memory_region_add_subregion(memory, 0x401e4000, &s->quadtimer);
+diff --git a/hw/dma/rt1061_edma.c b/hw/dma/rt1061_edma.c
+index 93450fa..7e0f83c 100644
+--- a/hw/dma/rt1061_edma.c
++++ b/hw/dma/rt1061_edma.c
+@@ -95,6 +95,8 @@ static void rt1061_edma_transfer(Rt1061Edma *s, unsigned int ch)
+     unsigned int ssize = sizes[extract32(attr, 8, 3)];
+     unsigned int dsize = sizes[extract32(attr, 0, 3)];
+     unsigned int beat = MAX(ssize, dsize);
++    uint32_t smask = (1u << extract32(attr, 11, 5)) - 1;
++    uint32_t dmask = (1u << extract32(attr, 3, 5)) - 1;
+     uint32_t error = BIT(3); /* NCE */
+     bool interrupt = false;
+ 
+@@ -110,7 +112,7 @@ static void rt1061_edma_transfer(Rt1061Edma *s, unsigned int ch)
+     }
+     if (!ssize || !dsize || !count || count > 8 * MiB ||
+         (count % beat) || ((src | soff) & (ssize - 1)) ||
+-        ((dst | doff) & (dsize - 1)) || (attr & 0xf8f8) ||
++        ((dst | doff) & (dsize - 1)) ||
+         !citer || !biter || ((citer | biter) & BIT(15)) ||
+         (csr & (TCD_ESG | TCD_LINK))) {
+         goto failed;
+@@ -120,19 +122,21 @@ static void rt1061_edma_transfer(Rt1061Edma *s, unsigned int ch)
+     for (uint32_t done = 0; done < count; done += beat) {
+         uint8_t data[32];
+ 
+-        for (unsigned int i = 0; i < beat; i += ssize, src += soff) {
++        for (unsigned int i = 0; i < beat; i += ssize) {
+             if (dma_memory_read(&address_space_memory, src, data + i, ssize,
+                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                 error = BIT(1); /* SBE */
+                 goto failed;
+             }
++            src = smask ? (src & ~smask) | ((src + soff) & smask) : src + soff;
+         }
+-        for (unsigned int i = 0; i < beat; i += dsize, dst += doff) {
++        for (unsigned int i = 0; i < beat; i += dsize) {
+             if (dma_memory_write(&address_space_memory, dst, data + i, dsize,
+                                  MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                 error = BIT(0); /* DBE */
+                 goto failed;
+             }
++            dst = dmask ? (dst & ~dmask) | ((dst + doff) & dmask) : dst + doff;
+         }
+     }
+     s->active = false;
+diff --git a/hw/i2c/rt1061_lpi2c.c b/hw/i2c/rt1061_lpi2c.c
+index 648b7a3..d9b4952 100644
+--- a/hw/i2c/rt1061_lpi2c.c
++++ b/hw/i2c/rt1061_lpi2c.c
+@@ -8,6 +8,8 @@
+ #include "qemu/bitops.h"
+ #include "qemu/fifo8.h"
+ #include "qemu/log.h"
++#include "qapi/visitor.h"
++#include "qapi/error.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/i2c/i2c.h"
+@@ -254,14 +256,79 @@ struct Rt1061Touch {
+     I2CSlave parent_obj;
+     uint8_t reg;
+     bool select_reg;
++    bool pressed;
++    Fifo8 reports;
++    uint8_t report[3];
++    bool has_report;
++    int32_t position;
++    qemu_irq irq;
+ };
+ 
++static void touch_report(Rt1061Touch *s, uint8_t type, int16_t delta)
++{
++    uint8_t report[] = { type, delta, (uint16_t)delta >> 8 };
++
++    if (fifo8_num_free(&s->reports) >= sizeof(report)) {
++        fifo8_push_all(&s->reports, report, sizeof(report));
++        qemu_irq_lower(s->irq);
++    }
++}
++
++static void touch_button(void *opaque, int line, int level)
++{
++    Rt1061Touch *s = opaque;
++
++    if (s->pressed != !!level) {
++        s->pressed = !!level;
++        if (level) {
++            touch_report(s, 2, 0);
++        } else {
++            touch_report(s, 0, 0);
++            touch_report(s, 3, 0);
++        }
++    }
++}
++
++static void touch_wheel_get(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    Rt1061Touch *s = RT1061_TOUCH(obj);
++
++    visit_type_int32(v, name, &s->position, errp);
++}
++
++static void touch_wheel_set(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    Rt1061Touch *s = RT1061_TOUCH(obj);
++    int32_t pos;
++    int64_t delta;
++
++    if (!visit_type_int32(v, name, &pos, errp)) {
++        return;
++    }
++    delta = (int64_t)pos - s->position;
++    if (delta) {
++        if (fifo8_num_free(&s->reports) < 3) {
++            error_setg(errp, "Touch report FIFO is full");
++            return;
++        }
++        touch_report(s, 1, CLAMP(delta, INT16_MIN, INT16_MAX));
++        s->position = pos;
++    }
++}
++
+ static int touch_event(I2CSlave *slave, enum i2c_event event)
+ {
+     Rt1061Touch *s = RT1061_TOUCH(slave);
+ 
+     if (event == I2C_START_SEND) {
+         s->select_reg = true;
++    } else if (event == I2C_START_RECV) {
++        s->has_report = !fifo8_is_empty(&s->reports);
++        if (s->has_report) {
++            fifo8_peek_buf(&s->reports, s->report, sizeof(s->report));
++        }
+     }
+     return 0;
+ }
+@@ -281,8 +348,23 @@ static int touch_send(I2CSlave *slave, uint8_t value)
+ static uint8_t touch_recv(I2CSlave *slave)
+ {
+     Rt1061Touch *s = RT1061_TOUCH(slave);
+-
+-    switch (s->reg++) {
++    unsigned int reg = s->reg++;
++
++    if (reg < 20) {
++        if (s->has_report) {
++            if (reg == 19) {
++                fifo8_drop(&s->reports, sizeof(s->report));
++                s->has_report = false;
++                qemu_set_irq(s->irq, fifo8_is_empty(&s->reports));
++                return s->report[2];
++            }
++            if (reg == 8 || reg == 18) {
++                return s->report[reg == 8 ? 0 : 1];
++            }
++        }
++        return reg == 8 ? 0xff : 0;
++    }
++    switch (reg) {
+     case 0x16: /* Firmware version, low and high bytes. */
+     case 0x17:
+     case 0xfc: /* Probe response. */
+@@ -293,16 +375,100 @@ static uint8_t touch_recv(I2CSlave *slave)
+     }
+ }
+ 
++static void touch_init(Object *obj)
++{
++    Rt1061Touch *s = RT1061_TOUCH(obj);
++
++    fifo8_create(&s->reports, 96);
++    qdev_init_gpio_in(DEVICE(obj), touch_button, 1);
++    qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
++}
++
++static void touch_finalize(Object *obj)
++{
++    fifo8_destroy(&RT1061_TOUCH(obj)->reports);
++}
++
++static void touch_reset(DeviceState *dev)
++{
++    Rt1061Touch *s = RT1061_TOUCH(dev);
++
++    s->pressed = false;
++    s->has_report = false;
++    s->position = 0;
++    fifo8_reset(&s->reports);
++    qemu_irq_raise(s->irq);
++}
++
+ static void touch_class_init(ObjectClass *klass, const void *data)
+ {
+     I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
+ 
+-    DEVICE_CLASS(klass)->desc = "Nest RT1061 touch controller (idle)";
++    DEVICE_CLASS(klass)->desc = "Nest RT1061 touch controller";
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), touch_reset);
++    object_class_property_add(klass, "wheel-position", "int", touch_wheel_get,
++                              touch_wheel_set, NULL, NULL);
+     sc->event = touch_event;
+     sc->send = touch_send;
+     sc->recv = touch_recv;
+ }
+ 
++#define TYPE_RT1061_SHTC "rt1061-shtc"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Shtc, RT1061_SHTC)
++
++struct Rt1061Shtc {
++    I2CSlave parent_obj;
++    uint16_t command;
++    uint8_t position;
++};
++
++static int shtc_event(I2CSlave *slave, enum i2c_event event)
++{
++    Rt1061Shtc *s = RT1061_SHTC(slave);
++
++    if (event == I2C_START_SEND) {
++        s->command = 0;
++    } else if (event == I2C_START_RECV) {
++        s->position = 0;
++    }
++    return 0;
++}
++
++static int shtc_send(I2CSlave *slave, uint8_t value)
++{
++    Rt1061Shtc *s = RT1061_SHTC(slave);
++
++    s->command = (s->command << 8) | value;
++    return 0;
++}
++
++static uint8_t shtc_recv(I2CSlave *slave)
++{
++    /* Each big-endian sample includes its Sensirion CRC-8. */
++    static const uint8_t sample[] = { 0x62, 0, 0xd, 0x80, 0, 0xa2 };
++    Rt1061Shtc *s = RT1061_SHTC(slave);
++    unsigned int pos = s->position;
++
++    if (pos >= sizeof(sample)) {
++        return 0xff;
++    }
++    s->position++;
++    if (s->command == 0x5c24 || s->command == 0x58e0) {
++        pos = (pos + 3) % sizeof(sample);
++    }
++    return sample[pos];
++}
++
++static void shtc_class_init(ObjectClass *klass, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "SHTC temperature and humidity measurements";
++    sc->event = shtc_event;
++    sc->send = shtc_send;
++    sc->recv = shtc_recv;
++}
++
+ #define TYPE_RT1061_POWER "rt1061-power"
+ OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Power, RT1061_POWER)
+ 
+@@ -354,6 +520,19 @@ static void rt1061_power_class_init(ObjectClass *klass, const void *data)
+     sc->recv = rt1061_power_recv;
+ }
+ 
++static uint8_t als_recv(I2CSlave *slave)
++{
++    Rt1061Power *s = RT1061_POWER(slave);
++
++    return s->regs[s->reg++];
++}
++
++static void als_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->desc = "Nest RT1061 ambient light sensor registers";
++    I2C_SLAVE_CLASS(klass)->recv = als_recv;
++}
++
+ static const TypeInfo lpi2c_types[] = {
+     {
+         .name = TYPE_RT1061_LPI2C,
+@@ -364,12 +543,23 @@ static const TypeInfo lpi2c_types[] = {
+         .name = TYPE_RT1061_TOUCH,
+         .parent = TYPE_I2C_SLAVE,
+         .instance_size = sizeof(Rt1061Touch),
++        .instance_init = touch_init,
++        .instance_finalize = touch_finalize,
+         .class_init = touch_class_init,
++    }, {
++        .name = TYPE_RT1061_SHTC,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Rt1061Shtc),
++        .class_init = shtc_class_init,
+     }, {
+         .name = TYPE_RT1061_POWER,
+         .parent = TYPE_I2C_SLAVE,
+         .instance_size = sizeof(Rt1061Power),
+         .class_init = rt1061_power_class_init,
++    }, {
++        .name = "rt1061-als",
++        .parent = TYPE_RT1061_POWER,
++        .class_init = als_class_init,
+     },
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+
