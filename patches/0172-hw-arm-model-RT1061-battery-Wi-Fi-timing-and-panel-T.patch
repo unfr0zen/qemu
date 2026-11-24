@@ -1,0 +1,286 @@
+From 776b7024f18dab14d4ba7b4de71bb018299689b3 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 11:50:55 -0500
+Subject: [PATCH] hw/arm: model RT1061 battery, Wi-Fi, timing and panel TE for
+ boot
+
+Extend the mimxrt1061 machine so the stock zirconium firmware boots past
+early controller bring-up:
+
+- Default ADC2 input 0 (battery sense) to a charged ~3.04 V so the firmware
+  stays in run mode 0 instead of shutting the pack off; a machine property
+  still overrides it.
+- Attach the Broadcom CYW43013 Wi-Fi radio: an i.MX uSDHC controller at
+  0x402c4000 (uSDHC2, IRQ 111) carrying an SDIO card backed by the BCM43341
+  model, which presents the same SDIO core the brcmfmac/WHD driver expects.
+  WL_REG_ON is tied active. Kconfig selects BCM43341 and SDHCI.
+- Model QuadTimer3 (0x401e4000): derive the channel counters from the virtual
+  clock so the piezo driver's chime delay and its cascaded 32-bit timestamp
+  both make progress.
+- Complete software-triggered ADC conversions when the status word is read, so
+  the controller's sensor sampling loop advances instead of waiting on a
+  hardware trigger the model does not implement.
+- Pulse the panel tearing-effect line (GPIO4 pin 17) at ~60 Hz as the display
+  vsync.
+
+Work in progress: the firmware now initialises battery, Weave, Wi-Fi, touch
+and the display command pipeline, but a controller sampling loop still blocks
+during the boot action (event-queue overflow ~16.6 s) and the compositor does
+not yet draw. Boot also requires a plaintext Sysenv identity (device id,
+pairing code, serial, model, MAC) since QEMU models no BEE; that lives outside
+the tree as a host-side image step.
+---
+ hw/arm/Kconfig      |   2 +
+ hw/arm/mimxrt1061.c | 161 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 163 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 4bbf031..1c6a886 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -89,9 +89,11 @@ config MIMXRT1061
+     default y
+     depends on TCG && ARM
+     select ARM_V7M
++    select BCM43341
+     select I2C
+     select IMX
+     select NEST_BOARD
++    select SDHCI
+     select UNIMP
+ 
+ config MPS3R
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index b978b7f..eb0af6f 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -6,6 +6,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qemu/timer.h"
+ #include "qemu/bitops.h"
+ #include "qemu/error-report.h"
+ #include "qemu/fifo8.h"
+@@ -28,7 +29,11 @@
+ #include "hw/gpio/imx_gpio.h"
+ #include "hw/i2c/i2c.h"
+ #include "hw/misc/unimp.h"
++#include "hw/net/bcm43341.h"
++#include "hw/sd/sd.h"
++#include "hw/sd/sdhci.h"
+ #include "hw/timer/imx_gpt.h"
++#include "net/net.h"
+ #include "system/address-spaces.h"
+ #include "system/dma.h"
+ 
+@@ -190,6 +195,10 @@ typedef struct Mimxrt1061MachineState {
+     Mimxrt1061DCP dcp;
+     MemoryRegion flash;
+     MemoryRegion ocram;
++    MemoryRegion quadtimer;
++    uint16_t qtmr_regs[0x80 / 2];
++    qemu_irq te_line;
++    QEMUTimer te_timer;
+     MemoryRegion flexram;
+     MemoryRegion banks[FLEXRAM_BANKS];
+     MemoryRegion gpr;
+@@ -755,6 +764,31 @@ static uint64_t mimxrt1061_adc_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     Mimxrt1061ADC *adc = opaque;
+ 
++    /*
++     * The firmware samples some channels in a tight loop, relying on a
++     * hardware trigger (timer/ADC_ETC) to keep conversions flowing rather than
++     * re-arming each one by hand. Model that by completing any configured,
++     * software-triggered channel every time the status word is read: refresh
++     * its result from the current input and flag it ready, so the polling loop
++     * makes progress instead of waiting forever.
++     */
++    if (offset == ADC_HS && !(adc->regs[ADC_CFG / 4] & ADC_ADTRG)) {
++        static const unsigned int shifts[] = { 4, 2, 0, 0 };
++        unsigned int mode = extract32(adc->regs[ADC_CFG / 4], 2, 2);
++
++        for (int i = 0; i < 8; i++) {
++            unsigned int channel = adc->regs[i] & 0x1f;
++
++            if (channel != ADC_DISABLED) {
++                uint32_t input = channel < ARRAY_SIZE(adc->input) ?
++                    MIN(adc->input[channel], 4095) : 0;
++
++                adc->regs[(ADC_R0 / 4) + i] = input >> shifts[mode];
++                adc->regs[ADC_HS / 4] |= BIT(i);
++            }
++        }
++        mimxrt1061_adc_update_irq(adc);
++    }
+     if (offset >= ADC_R0 && offset < ADC_CFG &&
+         !(adc->regs[ADC_GC / 4] & ADC_ADCO)) {
+         adc->regs[ADC_HS / 4] &= ~BIT((offset - ADC_R0) / 4);
+@@ -800,6 +834,74 @@ static const MemoryRegionOps mimxrt1061_adc_ops = {
+     .valid = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++/*
++ * QuadTimer (TMR3). The reference firmware's piezo driver reads the channel
++ * counters (CNTR, offset 0x0a within each 0x20-byte channel) as a time base:
++ * channels 1 and 3 are cascaded into a 32-bit microsecond timestamp (CNTR of
++ * one channel as the low half, HOLD of another as the high half), and a
++ * channel is used as a one-shot delay for the start-up chime. Derive the
++ * counters from the virtual clock at a fixed rate so that fast back-to-back
++ * reads return the same value (the driver spins until two reads match) while
++ * the counters still advance in real time. Other registers read back as
++ * written.
++ */
++#define QTMR_FREQ 1000000
++
++static uint64_t mimxrt1061_qtmr_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    unsigned int reg = offset & 0x1f;
++
++    if (reg == 0x0a || reg == 0x08) {
++        uint64_t ticks = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                                  QTMR_FREQ, NANOSECONDS_PER_SECOND);
++
++        /* CNTR holds the low half of the time base, HOLD the high half. */
++        return reg == 0x08 ? (ticks >> 16) & 0xffff : ticks & 0xffff;
++    }
++    if (offset < sizeof(s->qtmr_regs)) {
++        return s->qtmr_regs[offset / 2];
++    }
++    return 0;
++}
++
++static void mimxrt1061_qtmr_write(void *opaque, hwaddr offset, uint64_t value,
++                                  unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    if (offset < sizeof(s->qtmr_regs)) {
++        s->qtmr_regs[offset / 2] = value;
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_qtmr_ops = {
++    .read = mimxrt1061_qtmr_read,
++    .write = mimxrt1061_qtmr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 2, .max_access_size = 2 },
++};
++
++/*
++ * The display panel drives a tearing-effect (TE) line into GPIO4 pin 17,
++ * which the firmware uses as the per-frame vsync: the compositor arms the
++ * rising-edge interrupt, waits for it, draws, and repeats. Pulse the line at
++ * ~60 Hz so the compositor advances instead of stalling (and flooding its
++ * event queue). The GPIO's edge detection raises the interrupt.
++ */
++#define TE_PERIOD_NS (NANOSECONDS_PER_SECOND / 60)
++#define TE_GPIO_PIN 17
++
++static void mimxrt1061_te_tick(void *opaque)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    qemu_set_irq(s->te_line, 0);
++    qemu_set_irq(s->te_line, 1);
++    timer_mod(&s->te_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TE_PERIOD_NS);
++}
++
+ static uint32_t mimxrt1061_uart_status(Mimxrt1061UART *s)
+ {
+     unsigned int count = fifo8_num_used(&s->rx);
+@@ -1409,6 +1511,44 @@ static const TypeInfo mimxrt1061_ccm_type = {
+     .class_init = mimxrt1061_ccm_class_init,
+ };
+ 
++/*
++ * uSDHC2 carries the Broadcom CYW43013 (BCM43013A0) Wi-Fi radio over SDIO.
++ * The brcmfmac/WHD driver sees the same SDIO core as the BCM43341, so the
++ * existing chip model stands in for it. WL_REG_ON is tied active here, so
++ * the radio is always out of reset.
++ */
++static void mimxrt1061_init_wifi(DeviceState *armv7m)
++{
++    SysBusDevice *usdhc = SYS_BUS_DEVICE(qdev_new(TYPE_IMX_USDHC));
++    DeviceState *card = qdev_new(TYPE_SDIO_CARD);
++    DeviceState *chip = qdev_new(TYPE_BCM43341);
++    qemu_irq power;
++
++    qemu_configure_nic_device(chip, true, NULL);
++    qdev_realize_and_unref(chip, NULL, &error_fatal);
++
++    sysbus_realize_and_unref(usdhc, &error_fatal);
++    sysbus_mmio_map(usdhc, 0, 0x402c4000);
++    sysbus_connect_irq(usdhc, 0, qdev_get_gpio_in(armv7m, 111));
++
++    /* Broadcom's IDs, and no standard class: the driver matches either. */
++    qdev_prop_set_uint8(card, "class", 0);
++    qdev_prop_set_uint16(card, "vendor-id", 0x02d0);
++    qdev_prop_set_uint16(card, "device-id", 0xa804);
++    qdev_prop_set_uint16(card, "device-id-f2", 0xa804);
++    object_property_set_link(OBJECT(card), "function-device", OBJECT(chip),
++                             &error_fatal);
++    qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(usdhc), "sd-bus"),
++                           &error_fatal);
++
++    qdev_connect_gpio_out_named(chip, "card-int", 0,
++                                qdev_get_gpio_in_named(card, "card-int", 0));
++
++    power = qdev_get_gpio_in_named(card, "power", 0);
++    qemu_set_irq(power, 1);
++    qemu_set_irq(qdev_get_gpio_in_named(chip, "power", 0), 1);
++}
++
+ static void mimxrt1061_init_i2c(DeviceState *armv7m, DeviceState *edma)
+ {
+     const unsigned int instances[] = { 1, 3, 4 };
+@@ -1566,8 +1706,15 @@ static void mimxrt1061_init(MachineState *machine)
+         sysbus_mmio_map(dev, 0, bases[i]);
+         sysbus_connect_irq(dev, 0, qdev_get_gpio_in(armv7m, 80 + i * 2));
+         sysbus_connect_irq(dev, 1, qdev_get_gpio_in(armv7m, 81 + i * 2));
++        if (i == 3) {
++            s->te_line = qdev_get_gpio_in(gpio, TE_GPIO_PIN);
++        }
+     }
+ 
++    timer_init_ns(&s->te_timer, QEMU_CLOCK_VIRTUAL, mimxrt1061_te_tick, s);
++    timer_mod(&s->te_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TE_PERIOD_NS);
++
+     qdev_realize_and_unref(qdev_new(TYPE_FLINTSTONE_BOARD), NULL,
+                            &error_fatal);
+ 
+@@ -1586,6 +1733,12 @@ static void mimxrt1061_init(MachineState *machine)
+ 
+     mimxrt1061_init_i2c(armv7m, DEVICE(edma));
+ 
++    memory_region_init_io(&s->quadtimer, OBJECT(s), &mimxrt1061_qtmr_ops,
++                          s, "mimxrt1061.tmr3", 0x4000);
++    memory_region_add_subregion(memory, 0x401e4000, &s->quadtimer);
++
++    mimxrt1061_init_wifi(armv7m);
++
+     ccm = qdev_new(TYPE_MIMXRT1061_CCM);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(ccm), &error_fatal);
+     for (int i = 0; i < 2; i++) {
+@@ -1624,6 +1777,14 @@ static void mimxrt1061_instance_init(Object *obj)
+                                            OBJ_PROP_FLAG_READWRITE);
+         }
+     }
++
++    /*
++     * Present a charged battery by default so the reference firmware leaves
++     * run mode 0 instead of shutting the pack off. ADC2 input 0 is the main
++     * battery sense; the raw sample scales to about 3.04 V, matching a
++     * healthy unit. A machine property can still override it.
++     */
++    s->adc[1].input[0] = 3768;
+ }
+ 
+ static void mimxrt1061_finalize(Object *obj)
+-- 
+2.54.0 (Apple Git-157)
+
