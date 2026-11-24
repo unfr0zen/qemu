@@ -17,9 +17,10 @@ CPU held in reset. Add `--panel boe` to select the BOE strap instead of
 Tianma. The browser maps face clicks and wheel movements to the thermostat's
 touch-bar tap and swipe reports. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
 firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
-short GPT compare deadlines. Browser firmware boots use shift 8 for the
-first 150 million instructions after power-on or software reset, then
-return to shift 4 for normal interaction. Pass an explicit `-icount` to
+short GPT compare deadlines. Browser firmware boots use shift 7 for the
+first 260 million instructions after power-on or software reset. QEMU then
+paces the guest clock against wall time for dial animations, gestures and
+standby. Pass an explicit `-icount` to
 override this timing. With configured zirconium 2.2-9 firmware, click the
 face once to wake the temperature dial when the display is asleep.
 

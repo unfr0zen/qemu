@@ -61,7 +61,7 @@ class Mimxrt1061BootTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"X")
 
-    def test_startup_timing_returns_to_normal_shift(self):
+    def timing_image(self):
         image = self.flash_image()
         # Read the 32 kHz GPT around two identical 2M-instruction loops.
         # Send each elapsed 16-bit count on LPUART1, then exit.
@@ -69,12 +69,23 @@ class Mimxrt1061BootTests(unittest.TestCase):
                              "606ac01a2877000a2877013ef4d118200449abbe000000c01e40"
                              "0040184040420f0026000200")
         image[0x1600:0x1600 + len(code)] = code
+        return image
+
+    def test_startup_timing_returns_to_normal_shift(self):
         timing = "shift=4,startup-shift=8,startup-insns=1000000,sleep=off"
-        result = self.boot(image, extra=["-icount", timing])
+        result = self.boot(self.timing_image(), extra=["-icount", timing])
         self.assertEqual(result.returncode, 0, result.stderr)
         first, second = struct.unpack("<HH", result.stdout)
         self.assertAlmostEqual(first, 8913, delta=2)  # 272 ms, spans boundary
         self.assertAlmostEqual(second, 1049, delta=2)  # 32 ms at shift 4
+
+    def test_wall_clock_pacing_after_startup(self):
+        # Three million instructions remain at 128 ns each after startup.
+        timing = "shift=7,startup-shift=10,startup-insns=1000000,align=on"
+        start = time.monotonic()
+        result = self.boot(self.timing_image(), extra=["-icount", timing])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 0.36)
 
     def test_reject_ivt_pointing_into_trailer(self):
         image = self.flash_image()

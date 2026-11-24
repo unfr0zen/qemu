@@ -91,10 +91,12 @@ def main():
         command.extend(["-kernel", args.flash])
         # Firmware programs GPT compares only a few 32 kHz ticks ahead.
         if "-icount" not in extra:
-            timing = "shift=4,align=off,sleep=on"
             if args.ui:
                 # Cover the firmware's 32-second startup at the faster rate.
-                timing += ",startup-shift=8,startup-insns=150000000"
+                timing = ("shift=4,align=on,sleep=on,"
+                          "startup-shift=7,startup-insns=260000000")
+            else:
+                timing = "shift=4,align=off,sleep=on"
             command.extend(["-icount", timing])
     command += extra
     if args.ui:

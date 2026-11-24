@@ -1,19 +1,62 @@
-From eb8a28f1ff824c058c7d3d30bd99bacb5da012ec Mon Sep 17 00:00:00 2001
+From 1ce1728306a9ec777ffc84bb691fead34c513a0a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
-Date: Tue, 24 Nov 2026 14:16:32 -0500
+Date: Tue, 24 Nov 2026 14:42:13 -0500
 Subject: [PATCH] accel/tcg: support a bounded startup icount shift
 
-Allow a fixed virtual clock to cover device startup deadlines at a higher shift, then resume its normal rate. Cap each CPU budget at the transition to preserve timer deadlines. Restart the interval at system reset and migrate its origin with the instruction clock.
----
- accel/tcg/icount-common.c            | 67 +++++++++++++++++++++++++++-
- include/system/cpu-timers-internal.h |  2 +
- qemu-options.hx                      | 10 ++++-
- system/cpu-timers.c                  | 18 ++++++++
- system/vl.c                          |  6 +++
- 5 files changed, 100 insertions(+), 3 deletions(-)
+Limit the higher shift to a fixed number of instructions after reset. Split the vCPU budget at the transition and migrate the instruction base so guest timer deadlines stay continuous.
 
+When alignment is enabled, synchronize with elapsed host time starting at the end of the interval. Rebase host pacing on resume so accelerated startup time cannot become a long wall-clock sleep.
+---
+ accel/tcg/cpu-exec.c                 | 10 ++-
+ accel/tcg/icount-common.c            | 96 +++++++++++++++++++++++++++-
+ include/exec/icount.h                |  3 +
+ include/system/cpu-timers-internal.h |  2 +
+ qemu-options.hx                      | 11 +++-
+ system/cpu-timers.c                  | 18 ++++++
+ system/vl.c                          |  6 ++
+ 7 files changed, 141 insertions(+), 5 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index ad94f96..9d9bab4 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -50,6 +50,7 @@
+ /* -icount align implementation. */
+ 
+ typedef struct SyncClocks {
++    bool align;
+     int64_t diff_clk;
+     int64_t last_cpu_icount;
+     int64_t realtime_clock;
+@@ -72,7 +73,7 @@ static void align_clocks(SyncClocks *sc, CPUState *cpu)
+ {
+     int64_t cpu_icount;
+ 
+-    if (!icount_align_option) {
++    if (!sc->align) {
+         return;
+     }
+ 
+@@ -121,11 +122,16 @@ static void print_delay(const SyncClocks *sc)
+ 
+ static void init_delay_params(SyncClocks *sc, CPUState *cpu)
+ {
+-    if (!icount_align_option) {
++    sc->align = icount_align_option;
++    if (!sc->align) {
+         return;
+     }
+     sc->realtime_clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+     sc->diff_clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - sc->realtime_clock;
++    sc->align = icount_align_after_startup(&sc->diff_clk);
++    if (!sc->align) {
++        return;
++    }
+     sc->last_cpu_icount
+         = cpu->icount_extra + cpu->neg.icount_decr.u16.low;
+     if (sc->diff_clk < max_delay) {
 diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
-index b1b6c00..d18b26b 100644
+index b1b6c00..b51ad91 100644
 --- a/accel/tcg/icount-common.c
 +++ b/accel/tcg/icount-common.c
 @@ -34,6 +34,7 @@
@@ -24,7 +67,7 @@ index b1b6c00..d18b26b 100644
  #include "hw/core/cpu.h"
  #include "exec/icount.h"
  #include "system/cpu-timers-internal.h"
-@@ -48,6 +49,11 @@ static bool icount_sleep = true;
+@@ -48,6 +49,13 @@ static bool icount_sleep = true;
  /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
  #define MAX_ICOUNT_SHIFT 10
  
@@ -32,11 +75,13 @@ index b1b6c00..d18b26b 100644
 +static int64_t startup_insns;
 +static unsigned startup_shift;
 +static int64_t startup_extra_ns;
++static bool align_origin_valid;
++static int64_t align_origin;
 +
  bool icount_align_option;
  
  /* Do not count executed instructions */
-@@ -120,10 +126,36 @@ static int64_t icount_get_raw_locked(void)
+@@ -120,10 +128,60 @@ static int64_t icount_get_raw_locked(void)
      return qatomic_read(&timers_state.qemu_icount);
  }
  
@@ -45,12 +90,36 @@ index b1b6c00..d18b26b 100644
 +    return raw - qatomic_read(&timers_state.icount_startup_base);
 +}
 +
++/* Host pacing uses a new origin when a VM starts or resumes on this host. */
++static void icount_align_vm_change(void *opaque, bool running, RunState state)
++{
++    align_origin_valid = false;
++}
++
++bool icount_align_after_startup(int64_t *diff)
++{
++    if (!startup_insns) {
++        return true;
++    }
++    if (startup_elapsed(qatomic_read(&timers_state.qemu_icount)) <
++        startup_insns) {
++        return false;
++    }
++    if (!align_origin_valid) {
++        align_origin = *diff;
++        align_origin_valid = true;
++    }
++    *diff -= align_origin;
++    return true;
++}
++
 +static void icount_startup_reset(void *opaque)
 +{
 +    int64_t raw, bias;
 +
 +    seqlock_write_lock(&timers_state.vm_clock_seqlock,
 +                       &timers_state.vm_clock_lock);
++    align_origin_valid = false;
 +    raw = icount_get_raw_locked();
 +    /* Carry completed startup time forward before beginning the next run. */
 +    bias = MIN(startup_elapsed(raw), startup_insns) * startup_extra_ns;
@@ -74,7 +143,7 @@ index b1b6c00..d18b26b 100644
  }
  
  int64_t icount_get_raw(void)
-@@ -225,6 +257,16 @@ static void icount_adjust_vm(void *opaque)
+@@ -225,6 +283,16 @@ static void icount_adjust_vm(void *opaque)
  int64_t icount_round(int64_t count)
  {
      int shift = qatomic_read(&timers_state.icount_time_shift);
@@ -91,7 +160,7 @@ index b1b6c00..d18b26b 100644
      return (count + (1 << shift) - 1) >> shift;
  }
  
-@@ -420,8 +462,15 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+@@ -420,8 +488,15 @@ bool icount_configure(QemuOpts *opts, Error **errp)
      const char *option = qemu_opt_get(opts, "shift");
      bool sleep = qemu_opt_get_bool(opts, "sleep", true);
      bool align = qemu_opt_get_bool(opts, "align", false);
@@ -99,15 +168,15 @@ index b1b6c00..d18b26b 100644
 +                   qemu_opt_get(opts, "startup-insns");
      long time_shift = -1;
  
-+    if (startup && (!option || align || !strcmp(option, "auto"))) {
-+        error_setg(errp, "icount startup requires a fixed shift and align=off");
++    if (startup && (!option || !strcmp(option, "auto"))) {
++        error_setg(errp, "icount startup requires a fixed shift");
 +        return false;
 +    }
 +
      if (!option) {
          if (qemu_opt_get(opts, "align") != NULL) {
              error_setg(errp, "Please specify shift option when using align");
-@@ -449,6 +498,22 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+@@ -449,6 +524,25 @@ bool icount_configure(QemuOpts *opts, Error **errp)
          return false;
      }
  
@@ -122,6 +191,9 @@ index b1b6c00..d18b26b 100644
 +        }
 +        qemu_register_reset_nosnapshotload(icount_startup_reset, NULL);
 +        timers_state.icount_startup_enabled = true;
++        if (align) {
++            qemu_add_vm_change_state_handler(icount_align_vm_change, NULL);
++        }
 +        startup_shift = shift;
 +        startup_insns = insns;
 +        startup_extra_ns = (1 << shift) - (1 << time_shift);
@@ -130,6 +202,20 @@ index b1b6c00..d18b26b 100644
      icount_sleep = sleep;
      if (icount_sleep) {
          timers_state.icount_warp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL_RT,
+diff --git a/include/exec/icount.h b/include/exec/icount.h
+index 7a26b40..d7a96fd 100644
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -65,6 +65,9 @@ int64_t icount_to_ns(int64_t icount);
+  */
+ bool icount_configure(QemuOpts *opts, Error **errp);
+ 
++/* Remove the startup lead from the host pacing error; false during startup. */
++bool icount_align_after_startup(int64_t *diff);
++
+ /* used by tcg vcpu thread to calc icount budget */
+ int64_t icount_round(int64_t count);
+ 
 diff --git a/include/system/cpu-timers-internal.h b/include/system/cpu-timers-internal.h
 index 8c262ce..f1d242c 100644
 --- a/include/system/cpu-timers-internal.h
@@ -144,7 +230,7 @@ index 8c262ce..f1d242c 100644
      int64_t last_delta;
  
 diff --git a/qemu-options.hx b/qemu-options.hx
-index 21972f8..0c0301e 100644
+index 21972f8..af4d59d 100644
 --- a/qemu-options.hx
 +++ b/qemu-options.hx
 @@ -5224,13 +5224,13 @@ SRST
@@ -163,14 +249,15 @@ index 21972f8..0c0301e 100644
      Enable virtual instruction counter. The virtual cpu will execute one
      instruction every 2^N ns of virtual time. If ``auto`` is specified
      then the virtual cpu speed will be automatically adjusted to keep
-@@ -5252,6 +5252,12 @@ SRST
+@@ -5252,6 +5252,13 @@ SRST
      ``sleep=off`` cannot be used together with either ``shift=auto``
      or ``align=on``.
  
-+    With a fixed shift and ``align=off``, the optional pair
++    With a fixed shift, the optional pair
 +    ``startup-shift=M,startup-insns=I`` runs the first I instructions after
 +    each system reset at 2^M nanoseconds per instruction, then resumes the normal shift
 +    without discontinuity in virtual time. M must exceed the normal shift.
++    With ``align=on``, wall-clock pacing starts at the end of this interval.
 +    Use the same settings when replaying or restoring the machine.
 +
      ``align=on`` will activate the delay algorithm which will try to
