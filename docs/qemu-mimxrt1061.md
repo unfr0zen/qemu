@@ -1,7 +1,9 @@
 # NXP i.MX RT1061
 
-The `mimxrt1061` machine runs the Cortex-M7 firmware of the Nest Learning
-Thermostat (4th gen) from an external FlexSPI NOR dump. Build QEMU with
+The `mimxrt1061` machine runs the zirconium Cortex-M7 firmware of the Nest
+Thermostat from an external FlexSPI NOR dump. Google lists zirconium's
+`2.2-9` release under Nest Thermostat in its [software update history](https://support.google.com/googlehome/answer/9263516).
+Build QEMU with
 `./setup.sh`, then launch from the repository root.
 
 ```sh
@@ -10,10 +12,10 @@ Thermostat (4th gen) from an external FlexSPI NOR dump. Build QEMU with
 
 Add `--ui` for the browser display and LPUART1 console at
 `http://127.0.0.1:8075`. Run `./run.sh --mimxrt1061 --ui` to preview
-the charcoal housing and 2.7-inch, 320 × 240 landscape display with the
+the charcoal housing and 320 × 240 landscape display with the
 CPU held in reset. Add `--panel boe` to select the BOE strap instead of
-Tianma. Click the face to press the button and scroll over the ring to turn
-the wheel. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
+Tianma. The browser maps face clicks and wheel movements to the thermostat's
+touch-bar tap and swipe reports. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
 firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
 short GPT compare deadlines. Pass an explicit `-icount` to override it.
 
