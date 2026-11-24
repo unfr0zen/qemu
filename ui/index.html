@@ -106,7 +106,7 @@
   /* The housing follows the face selected by /config. */
   svg.device:not(.onyx) .onyx, svg.device.onyx .steel,
   svg.device:not(.rt1061) .rt1061, svg.device.rt1061 .steel { display: none; }
-  body.rt1061 .panels, body.rt1061 #sound,
+  body.rt1061 .panels,
   svg.device.rt1061 #marks { display: none; }
   svg.device.rt1061 #screenUnavailable { fill: #e4e7e8; }
   /* The E's frosted cover scatters the panel's light a little. */
@@ -630,10 +630,8 @@
   }, 1000);
 
   /* ---------- the piezo ---------- */
-  // PWM1 as the board reports it: a tone starts at hz and stops at 0, each
-  // stamped with guest time, so a click lasts the 3 ms the firmware asked
-  // for even when both ends arrive together. Browsers only let a page play
-  // sound after a click on it, hence the toggle.
+  // The piezo is one voice. Schedule its edges on the guest clock so short
+  // clicks retain their duration when several events arrive together.
   let audio = null, tone = null, soundOn = false;
   try { soundOn = localStorage.getItem("sound") === "1"; } catch (e) {}
   function soundShow() {
@@ -645,29 +643,43 @@
     audio = audio || new AudioContext();
     audio.resume();
   }
+  function stopTone() {
+    if (tone) {
+      tone.osc.stop();
+      tone = null;
+    }
+  }
   $("sound").addEventListener("click", () => {
     soundOn = !soundOn;
+    if (!soundOn) stopTone();
     try { localStorage.setItem("sound", soundOn ? "1" : "0"); } catch (e) {}
     soundUnlock();
     soundShow();
   });
   document.addEventListener("pointerdown", soundUnlock);
   function onTone(t) {
-    if (!soundOn || !audio || audio.state !== "running") { tone = null; return; }
+    if (!soundOn || !audio || audio.state !== "running") return;
     const now = audio.currentTime;
-    if (tone) {
-      tone.osc.stop(Math.max(now, tone.start + (t.t - tone.t) / 1e6));
-      tone = null;
-    }
-    if (t.hz > 0) {
+    if (!tone) {
+      if (!t.hz) return;
       const osc = audio.createOscillator(), gain = audio.createGain();
       osc.type = "square";
-      osc.frequency.value = t.hz;
-      gain.gain.value = 0.15;
+      gain.gain.value = 0;
       osc.connect(gain).connect(audio.destination);
       osc.start(now);
-      tone = { osc, start: now, t: t.t };
+      tone = { osc, gain, when: now, t: t.t };
     }
+    // Re-anchor after a VM reset or when accelerated guest time runs ahead.
+    let when = Math.max(now, tone.when + (t.t - tone.t) / 1e6);
+    if (t.t < tone.t || when > now + 0.25) {
+      tone.osc.frequency.cancelScheduledValues(now);
+      tone.gain.gain.cancelScheduledValues(now);
+      when = now;
+    }
+    if (t.hz) tone.osc.frequency.setValueAtTime(t.hz, when);
+    tone.gain.gain.setValueAtTime(t.hz ? 0.15 : 0, when);
+    tone.when = when;
+    tone.t = t.t;
   }
   soundShow();
 
@@ -825,7 +837,7 @@
     const ev = new EventSource("/stream");
     ev.onmessage = (e) => render(JSON.parse(e.data));
     ev.addEventListener("tone", (e) => onTone(JSON.parse(e.data)));
-    ev.onerror = () => render({ linked: false, pins: last.pins });
+    ev.onerror = () => { stopTone(); render({ linked: false, pins: last.pins }); };
     openLogs(ev);
     openScreen(ev);
     if (!rt1061) {

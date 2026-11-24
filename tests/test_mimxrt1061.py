@@ -84,10 +84,13 @@ class Mimxrt1061BootTests(unittest.TestCase):
 @unittest.skipUnless(QEMU, "set QEMU_SYSTEM_ARM to a patched QEMU")
 class Mimxrt1061PeripheralTests(unittest.TestCase):
     @contextlib.contextmanager
-    def machine(self, panel, *, flash=None):
+    def machine(self, panel, *, flash=None, board_log=False):
         with tempfile.TemporaryDirectory(prefix="rt1061-qtest-") as directory:
             root = Path(directory)
             args = [QEMU, "-M", f"mimxrt1061,panel={panel},adc2-input3=2048"]
+            if board_log:
+                args += ["-chardev", f"file,id=board,path={root}/board.log",
+                         "-global", "driver=flintstone.board,property=chardev,value=board"]
             if flash is not None:
                 image = root / "flash.bin"
                 image.write_bytes(flash)
@@ -260,6 +263,36 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             command(0x20, 0x1f00)
             self.assertEqual(self.read(0x60001f00), 0x44434241)
             self.assertEqual((root / "flash.bin").read_bytes(), flash)
+
+    def test_piezo_tracks_guest_pwm(self):
+        with self.machine("tianma", board_log=True) as root:
+            base = 0x403dc000
+
+            def pwm(offset, value):
+                self.write(base + offset, value, "w")
+
+            pwm(0x02, -18750 & 0xffff)  # INIT
+            pwm(0x0e, 18749)            # VAL1, 37500 counts per period
+            pwm(0x06, 1 << 4)           # divide IPG by two
+            pwm(0x180, 1)               # enable PWM_X0
+            pwm(0x188, 0x101)           # run and load
+            self.command("clock_step 3000000")
+            pwm(0x0e, 6249)             # buffered until LDOK
+            pwm(0x188, 0x101)           # 3000 Hz
+            pwm(0x182, 1)               # mask output
+            pwm(0x182, 0)
+            pwm(0x188, 0)               # stop counter
+            pwm(0x0e, 0)                # coincident compare edges, silent
+            pwm(0x188, 0x101)
+            pwm(0x0e, 18749)
+            pwm(0x188, 0x101)
+            self.monitor("system_reset")
+
+            tones = [line.split() for line in (root / "board.log").read_text().splitlines()
+                     if line.startswith("BEEPER o ")]
+            self.assertEqual([int(e[2]) for e in tones],
+                             [0, 2000, 3000, 0, 3000, 0, 2000, 0])
+            self.assertEqual(int(tones[2][3]) - int(tones[1][3]), 3000)
 
     def test_quadtimer_waits_for_external_edges(self):
         with self.machine("tianma"):

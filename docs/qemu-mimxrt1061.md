@@ -19,6 +19,10 @@ touch-bar tap and swipe reports. Direct QEMU launches use `-M mimxrt1061,panel=b
 firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
 short GPT compare deadlines. Pass an explicit `-icount` to override it.
 
+Click **sound off** above the display to enable browser audio. The browser
+plays the frequency and duration programmed on FlexPWM1 output X0 using a
+fixed-volume square wave. Click **sound on** to mute it.
+
 LPUART1 is the console. Use Ctrl-A X to quit. For instruction tracing, add
 `-d in_asm,guest_errors -D rt1061.log`. For GDB, add `-S -gdb tcp::1234`.
 

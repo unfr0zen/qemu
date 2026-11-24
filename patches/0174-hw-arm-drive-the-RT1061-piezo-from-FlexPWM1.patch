@@ -1,0 +1,135 @@
+From 24521e4da7d7d9b5e28e735c52985b2d86fe242b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:38:13 -0500
+Subject: [PATCH] hw/arm: drive the RT1061 piezo from FlexPWM1
+
+Model the PWM_X0 compare window, prescaler and output gates. Send frequency transitions to the board chardev at guest time so the browser can reproduce short clicks.
+---
+ hw/arm/mimxrt1061.c | 76 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 37e97cf..78dcbc5 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -99,6 +99,17 @@
+ #define OCOTP_GP3_WORD       56
+ #define OCOTP_SHADOW_STRIDE  16
+ 
++#define IPG_CLOCK_HZ 150000000
++#define PWM_INIT    0x02
++#define PWM_CTRL2   0x04
++#define PWM_CTRL    0x06
++#define PWM_VAL0    0x0a
++#define PWM_VAL1    0x0e
++#define PWM_OUTEN   0x180
++#define PWM_MASK    0x182
++#define PWM_MCTRL   0x188
++#define PWM_FSTS    0x18e
++
+ #define ADC_HS       0x20
+ #define ADC_R0       0x24
+ #define ADC_CFG      0x44
+@@ -200,6 +211,10 @@ typedef struct Mimxrt1061MachineState {
+     MemoryRegion ocram;
+     MemoryRegion adc_etc;
+     uint32_t etc_regs[0x150 / 4];
++    MemoryRegion pwm1;
++    uint16_t pwm_regs[0x196 / 2];
++    uint32_t pwm_hz;
++    qemu_irq piezo;
+     MemoryRegion quadtimer;
+     uint16_t qtmr_regs[0x80 / 2];
+     qemu_irq te_line;
+@@ -905,6 +920,57 @@ static const MemoryRegionOps mimxrt1061_etc_ops = {
+     .valid = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
++/* The piezo is wired to FlexPWM1 submodule 0 output X. */
++static uint64_t mimxrt1061_pwm_read(void *opaque, hwaddr off, unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++
++    return s->pwm_regs[off / 2];
++}
++
++static void mimxrt1061_pwm_write(void *opaque, hwaddr off, uint64_t value,
++                                 unsigned size)
++{
++    Mimxrt1061MachineState *s = opaque;
++    uint16_t *reg = s->pwm_regs;
++
++    if (off == PWM_FSTS) {
++        reg[off / 2] &= ~(value & 0xf);
++        return;
++    }
++    reg[off / 2] = value;
++    if (off == PWM_MCTRL) {
++        /* LDOK applies the buffered period and prescaler at reload. */
++        if (value & BIT(0)) {
++            uint16_t init = reg[PWM_INIT / 2];
++            uint16_t last = reg[PWM_VAL1 / 2] - init;
++            uint16_t edge = reg[PWM_VAL0 / 2] - init;
++            unsigned prescale = extract32(reg[PWM_CTRL / 2], 4, 3);
++
++            s->pwm_hz = edge < last ?
++                (IPG_CLOCK_HZ >> prescale) / (last + 1) : 0;
++        }
++        reg[off / 2] &= ~0xff; /* LDOK consumed, CLDOK is write-only */
++    }
++    if (off == PWM_MCTRL || off == PWM_OUTEN || off == PWM_MASK ||
++        off == PWM_CTRL2) {
++        bool enabled = (reg[PWM_MCTRL / 2] & BIT(8)) &&
++                       (reg[PWM_OUTEN / 2] & BIT(0)) &&
++                       !(reg[PWM_MASK / 2] & BIT(0)) &&
++                       !(reg[PWM_CTRL2 / 2] & 3);
++
++        qemu_set_irq(s->piezo, enabled ? s->pwm_hz : 0);
++    }
++}
++
++static const MemoryRegionOps mimxrt1061_pwm_ops = {
++    .read = mimxrt1061_pwm_read,
++    .write = mimxrt1061_pwm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 2,
++    .valid.max_access_size = 2,
++};
++
+ /* Without comparator edges, the power monitor's cascaded counters stay idle. */
+ static uint64_t mimxrt1061_qtmr_read(void *opaque, hwaddr offset, unsigned size)
+ {
+@@ -1488,6 +1554,9 @@ static void mimxrt1061_reset(void *opaque)
+     memcpy(s->fuse_shadows, s->fuses, sizeof(s->fuses));
+     memset(s->analog_regs, 0, sizeof(s->analog_regs));
+     memset(s->etc_regs, 0, sizeof(s->etc_regs));
++    memset(s->pwm_regs, 0, sizeof(s->pwm_regs));
++    s->pwm_hz = 0;
++    qemu_set_irq(s->piezo, 0);
+     memset(s->qtmr_regs, 0, sizeof(s->qtmr_regs));
+     memset(s->ccm_regs, 0, sizeof(s->ccm_regs));
+     memset(s->dcdc_regs, 0, sizeof(s->dcdc_regs));
+@@ -1580,7 +1649,7 @@ static uint32_t mimxrt1061_clock_frequency(IMXCCMState *s, IMXClk clock)
+     switch (clock) {
+     case CLK_IPG:
+     case CLK_IPG_HIGH:
+-        return 150000000;
++        return IPG_CLOCK_HZ;
+     case CLK_HIGH:
+         return 24000000;
+     case CLK_32k:
+@@ -1825,6 +1894,11 @@ static void mimxrt1061_init(MachineState *machine)
+     board = qdev_new(TYPE_FLINTSTONE_BOARD);
+     qdev_realize_and_unref(board, NULL, &error_fatal);
+ 
++    s->piezo = qdev_get_gpio_in_named(board, FLINTSTONE_BOARD_BEEPER, 0);
++    memory_region_init_io(&s->pwm1, OBJECT(s), &mimxrt1061_pwm_ops,
++                          s, "mimxrt1061.pwm1", sizeof(s->pwm_regs));
++    memory_region_add_subregion(memory, 0x403dc000, &s->pwm1);
++
+     dbi = SYS_BUS_DEVICE(qdev_new("rt1061-dbi"));
+     sysbus_realize_and_unref(dbi, &error_fatal);
+     sysbus_mmio_map(dbi, 0, 0x402f0000);
+-- 
+2.54.0 (Apple Git-157)
+
