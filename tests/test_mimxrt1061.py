@@ -294,6 +294,26 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
                              [0, 2000, 3000, 0, 3000, 0, 2000, 0])
             self.assertEqual(int(tones[2][3]) - int(tones[1][3]), 3000)
 
+    def test_usdhc_clock_and_sdio_command(self):
+        with self.machine("tianma"):
+            base = 0x402c4000
+            self.write(base + 0x2c, 0x01000000)  # software reset
+            self.write(base + 0xc0, 0)           # idle clock may gate
+            self.assertEqual(self.read(base + 0x24) & 0x88, 0x88)
+            self.write(base + 0x2c, 0x0f, "b")   # reserved SYS_CTRL bits
+            self.assertEqual(self.read(base + 0x2c) & 0x0f, 0)
+            self.write(base + 0x2c, 0x000f2020)  # change divider and prescaler
+            self.assertEqual(self.read(base + 0x2c), 0x000f2020)
+            self.assertEqual(self.read(base + 0x24) & 8, 8)
+            self.write(base + 0xc0, 0x100)       # force SDCLK on
+            self.assertEqual(self.read(base + 0x24) & 0x88, 8)
+            self.write(base + 0xc0, 0)
+            self.write(base + 0x34, 0xffffffff)  # enable command status
+            self.write(base + 0x08, 0)
+            self.write(base + 0x0c, 0x05020000)  # CMD5, IO_SEND_OP_COND
+            self.assertEqual(self.read(base + 0x30) & 0xffff0001, 1)
+            self.assertGreater((self.read(base + 0x10) >> 28) & 7, 0)
+
     def test_quadtimer_waits_for_external_edges(self):
         with self.machine("tianma"):
             base = 0x401e4000

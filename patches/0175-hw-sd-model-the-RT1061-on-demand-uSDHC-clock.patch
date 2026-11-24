@@ -1,0 +1,99 @@
+From f24224a6e68f48b593142df4005844ce6b867062 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:53:41 -0500
+Subject: [PATCH] hw/sd: model the RT1061 on-demand uSDHC clock
+
+RT1061 reserves SYS_CTRL bits 3:0. Its driver polls PRES_STATE.SDSTB before programming the divider and expects the card clock to run for a command even when the idle clock is gated. Opt this board into automatic clock control and keep divider updates synchronous with MMIO.
+---
+ hw/arm/mimxrt1061.c   |  1 +
+ hw/sd/sdhci.c         | 21 +++++++++++++++++++--
+ include/hw/sd/sdhci.h |  1 +
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 78dcbc5..0c1fe54 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -1686,6 +1686,7 @@ static void mimxrt1061_init_wifi(DeviceState *armv7m)
+     qemu_configure_nic_device(chip, true, NULL);
+     qdev_realize_and_unref(chip, NULL, &error_fatal);
+ 
++    qdev_prop_set_bit(DEVICE(usdhc), "auto-sd-clock", true);
+     sysbus_realize_and_unref(usdhc, &error_fatal);
+     sysbus_mmio_map(usdhc, 0, 0x402c4000);
+     sysbus_connect_irq(usdhc, 0, qdev_get_gpio_in(armv7m, 111));
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 7da01e5..9e6735d 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -1010,7 +1010,7 @@ static void sdhci_data_transfer(void *opaque)
+ 
+ static bool sdhci_can_issue_command(SDHCIState *s)
+ {
+-    if (!SDHC_CLOCK_IS_ON(s->clkcon) ||
++    if ((!s->auto_sd_clock && !SDHC_CLOCK_IS_ON(s->clkcon)) ||
+         (((s->prnsts & SDHC_DATA_INHIBIT) || s->stopped_state) &&
+         ((s->cmdreg & SDHC_CMD_DATA_PRESENT) ||
+         ((s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY &&
+@@ -1704,7 +1704,7 @@ static uint64_t esdhc_read(void *opaque, hwaddr offset, unsigned size)
+     case SDHC_PRNSTS:
+         /* Add SDSTB (SD Clock Stable) bit to PRNSTS */
+         ret = sdhci_read(opaque, offset, size) & ~ESDHC_PRNSTS_SDSTB;
+-        if (s->clkcon & SDHC_CLOCK_INT_STABLE) {
++        if (s->auto_sd_clock || (s->clkcon & SDHC_CLOCK_INT_STABLE)) {
+             ret |= ESDHC_PRNSTS_SDSTB;
+         }
+         break;
+@@ -1740,6 +1740,13 @@ esdhc_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+     case ESDHC_WTMK_LVL:
+         break;
+ 
++    case SDHC_CLKCON:
++        /* RT1061 SYS_CTRL[3:0] are reserved; SDCLK runs on demand. */
++        if (s->auto_sd_clock) {
++            val &= ~0xfULL;
++        }
++        sdhci_write(opaque, offset, val, size);
++        break;
+     case ESDHC_VENDOR_SPEC:
+         s->vendor_spec = value;
+         if (value & ESDHC_FRC_SDCLK_ON) {
+@@ -1952,6 +1959,15 @@ static void imx_usdhc_init(Object *obj)
+     qdev_prop_set_uint8(dev, "sd-spec-version", 3);
+ }
+ 
++static const Property imx_usdhc_properties[] = {
++    DEFINE_PROP_BOOL("auto-sd-clock", SDHCIState, auto_sd_clock, false),
++};
++
++static void imx_usdhc_class_init(ObjectClass *klass, const void *data)
++{
++    device_class_set_props(DEVICE_CLASS(klass), imx_usdhc_properties);
++}
++
+ /* --- qdev Samsung s3c --- */
+ 
+ #define S3C_SDHCI_CONTROL2      0x80
+@@ -2039,6 +2055,7 @@ static const TypeInfo sdhci_types[] = {
+         .name = TYPE_IMX_USDHC,
+         .parent = TYPE_SYSBUS_SDHCI,
+         .instance_init = imx_usdhc_init,
++        .class_init = imx_usdhc_class_init,
+     },
+     {
+         .name = TYPE_S3C_SDHCI,
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index 62366c8..f8dfd0a 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -105,6 +105,7 @@ struct SDHCIState {
+      * to be protected. Set wp_inverted to invert the signal.
+      */
+     bool wp_inverted;
++    bool auto_sd_clock;
+ };
+ typedef struct SDHCIState SDHCIState;
+ 
+-- 
+2.54.0 (Apple Git-157)
+
