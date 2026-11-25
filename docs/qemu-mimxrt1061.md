@@ -61,11 +61,47 @@ selects Tianma when high and BOE when low. LPUART3 provides Broadcom BLE
 HCI setup responses, or accepts a second QEMU serial backend for an
 external controller.
 
+The DCP at `0x402fc000` supports SHA-256 context switching. Each channel
+saves its hash state in guest RAM at `CONTEXT + 16 + (3 - channel) * 52`.
+Continuation packets restore that state, including across engine resets;
+final packets write the digest to both the context and payload buffers.
+The firmware uses these hashes for its message and list layout cache.
+Channel context placement follows the
+[NXP DCP driver](https://github.com/nxp-mcuxpresso/mcux-sdk/blob/main/drivers/dcp/fsl_dcp.c).
+
 DMAMUX routes LPI2C and UART receive requests to eDMA and supports
 always-on requests for memory and display transfers. LPI2C3 exposes power
 registers at `0x36`, temperature and humidity samples at `0x70`, and
 ambient-light registers at `0x39`. LPI2C4 exposes button and wheel reports
 at `0x08` and signals pending reports on GPIO4 pin 29.
+
+## Wi-Fi
+
+The CYW43013-facing SDIO bus uses the `bcm43341` FullMAC model. Its default
+access point is the open SSID `QEMU` on channel 6. QEMU user-mode networking
+provides DHCP and NAT; it does not connect to the host's physical Wi-Fi AP.
+The guest still needs a saved network provision for the virtual AP.
+
+For zirconium 2.2-9, the `nlnmprovisions` TLV contains a common-profile
+`0x2003` array with an anonymous structure for each network. The `QEMU`
+record uses network type 2 (`0x3001`), SSID bytes (`0x28fb`), security 1
+(open, `0x28fd`), and band 2 (2.4 GHz, `0x28ff`). Its network ID (`0x0802`)
+is `0xee06cd3b`: CRC32 seeded with `0xffffffff` over the SSID, band byte,
+and security byte. Persist settings through the guest KVS writer so sector
+authentication and record checksums remain consistent. Do not substitute
+credentials for a real household network or patch firmware connectivity flags.
+
+To name the NAT backend explicitly and capture its Ethernet traffic:
+
+```sh
+./run.sh --mimxrt1061 --ui --flash /path/to/provisioned-nor.bin -- \
+  -nic user,model=bcm43341,id=wifi \
+  -object filter-dump,id=capture,netdev=wifi,file=/path/to/wifi.pcap
+```
+
+The model reports authentication, link, and SSID events independently.
+Successful association and DHCP do not establish cloud commissioning or
+cloud authentication with a synthetic device identity.
 
 ## Backplate room controls
 

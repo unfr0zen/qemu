@@ -1,6 +1,7 @@
 """FlexSPI boot and peripheral checks for the i.MX RT1061."""
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -171,6 +172,65 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
 
     def write(self, address, value, size="l"):
         self.command(f"write{size} {address:#x} {value:#x}")
+
+    def dcp_context_hash(self, data, flags, channel=3):
+        base, packet, context = 0x402fc000, 0x20200000, 0x20201000
+        source, output = 0x20203000, 0x20204000
+        self.write(base + 0x08, 0xc0000000)  # release reset and clock gate
+        self.write(base + 0x04, 1 << 21)    # context switching, no context cache
+        self.write(base + 0x20, 0xf)
+        self.write(base + 0x50, context)
+        padded = data + bytes(-len(data) % 4)
+        for offset in range(0, len(padded), 4):
+            self.write(source + offset,
+                       int.from_bytes(padded[offset:offset + 4], "little"))
+        words = (0, 0x43 | flags, 0x20000, source, 0, len(data), output, 0)
+        for index, value in enumerate(words):
+            self.write(packet + 4 * index, value)
+        self.write(base + 0x100 + 0x40 * channel, packet)
+        self.write(base + 0x110 + 0x40 * channel, 1)
+        self.assertEqual(self.read(packet + 28), 1)
+        address = context + 16 + (3 - channel) * 52
+        saved = b"".join(self.read(address + offset).to_bytes(4, "little")
+                         for offset in range(0, 36, 4))
+        digest = b"".join(self.read(output + offset).to_bytes(4, "little")
+                          for offset in range(0, 32, 4))
+        return saved, digest
+
+    def test_dcp_sha256_context_writeback(self):
+        with self.machine("tianma"):
+            for channel in range(4):
+                for size in (0, 3, 55, 56, 63, 64, 127, 128, 257):
+                    with self.subTest(channel=channel, size=size):
+                        data = bytes(i % 251 for i in range(size))
+                        saved, digest = self.dcp_context_hash(data, 0x3000, channel)
+                        expected = hashlib.sha256(data).digest()[::-1]
+                        self.assertEqual(digest, expected)
+                        self.assertEqual(saved[:32], expected)
+                        self.assertEqual(struct.unpack_from("<I", saved, 32)[0], size)
+
+    def test_dcp_sha256_context_survives_device_reset(self):
+        with self.machine("tianma"):
+            data = bytes(range(128))
+            saved, _ = self.dcp_context_hash(data, 0x1000)
+            self.assertNotEqual(saved[:32], bytes(32))
+            self.assertEqual(struct.unpack_from("<I", saved, 32)[0], 128)
+            self.monitor("system_reset")
+            final, digest = self.dcp_context_hash(b"tail", 0x2000)
+            self.assertEqual(digest, hashlib.sha256(data + b"tail").digest()[::-1])
+            self.assertEqual(final[:32], digest)
+
+    def test_dcp_sha256_restores_interleaved_contexts(self):
+        with self.machine("tianma"):
+            first, _ = self.dcp_context_hash(b"A" * 128, 0x1000)
+            second, _ = self.dcp_context_hash(b"B" * 64, 0x1000)
+            for saved, prefix in ((first, b"A" * 128), (second, b"B" * 64)):
+                for offset in range(0, len(saved), 4):
+                    self.write(0x20201010 + offset,
+                               int.from_bytes(saved[offset:offset + 4], "little"))
+                _, digest = self.dcp_context_hash(b"suffix", 0x2000)
+                self.assertEqual(digest,
+                                 hashlib.sha256(prefix + b"suffix").digest()[::-1])
 
     def test_panel_straps_and_dma_scanout(self):
         for panel in ("tianma", "boe"):
@@ -510,6 +570,82 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             self.write(base + 0x0c, 0x05020000)  # CMD5, IO_SEND_OP_COND
             self.assertEqual(self.read(base + 0x30) & 0xffff0001, 1)
             self.assertGreater((self.read(base + 0x10) >> 28) & 7, 0)
+
+    def test_wifi_join_authentication_events(self):
+        with self.machine("tianma"):
+            base = 0x402c4000
+            self.write(base + 0x34, 0xffffffff)
+
+            def sd_command(index, argument, data=False):
+                self.write(base + 0x30, 0xffffffff)
+                self.write(base + 0x08, argument)
+                self.write(base + 0x0c, (index << 24) | 0x20000 |
+                           (0x200000 if data else 0))
+                self.assertEqual(self.read(base + 0x30) & 0xffff0001, 1)
+                return self.read(base + 0x10)
+
+            def direct(function, address, value):
+                return sd_command(52, 0x80000000 | (function << 28) |
+                                  (address << 9) | value)
+
+            def transfer(function, address, payload=None, length=512):
+                size = len(payload) if payload is not None else length
+                self.write(base + 0x04, 0x10000 | size)
+                self.write(base + 0x48, 0 if payload is not None else 0x10)
+                sd_command(53, (0x80000000 if payload is not None else 0) |
+                           (function << 28) | (address << 9) | (size & 511), True)
+                if payload is not None:
+                    padded = payload + bytes(-size % 4)
+                    for offset in range(0, len(padded), 4):
+                        self.write(base + 0x20,
+                                   int.from_bytes(padded[offset:offset + 4], "little"))
+                    return None
+                return b"".join(self.read(base + 0x20).to_bytes(4, "little")
+                                for _ in range((size + 3) // 4))[:size]
+
+            def backplane(address, value):
+                for offset, shift in ((0x1000a, 8), (0x1000b, 16), (0x1000c, 24)):
+                    direct(1, offset, (address >> shift) & 255)
+                transfer(1, address & 0x7fff, struct.pack("<I", value))
+
+            sd_command(5, 0x00ff8000)
+            rca = sd_command(3, 0) & 0xffff0000
+            sd_command(7, rca)
+            direct(0, 2, 6)
+            backplane(0, 0)  # synthetic radio firmware payload
+            backplane(0x18103800, 1)
+            backplane(0x18103800, 0)
+            sequence = 0
+
+            def ioctl(command, payload):
+                nonlocal sequence
+                cdc = struct.pack("<4I", command, len(payload), 2, 0) + payload
+                size = 12 + len(cdc)
+                header = struct.pack("<HH8B", size, size ^ 0xffff,
+                                     sequence, 0, 0, 12, 0, 0, 0, 0)
+                sequence += 1
+                transfer(2, 0, header + cdc)
+                response = transfer(2, 0)
+                self.assertEqual(response[5] & 15, 0)
+                self.assertEqual(struct.unpack_from("<i", response, 24)[0], 0)
+
+            mask = bytearray(18)
+            for event in (0, 3, 16):
+                mask[event // 8] |= 1 << (event % 8)
+            ioctl(263, b"event_msgs\0" + mask)
+            ioctl(26, struct.pack("<I32s", 4, b"QEMU"))
+            self.command("clock_step 60000000")
+            events = []
+            for _ in range(3):
+                frame = transfer(2, 0)
+                self.assertEqual(frame[5] & 15, 1)
+                message = frame[7] + 4 + 24
+                events.append(struct.unpack_from(">I", frame, message + 4)[0])
+                self.assertEqual(struct.unpack_from(">I", frame, message + 8)[0], 0)
+                self.assertEqual(frame[message + 24:message + 30],
+                                 bytes.fromhex("024334100001"))
+            self.assertEqual(events, [3, 16, 0])
+            self.assertEqual(transfer(2, 0)[:4], bytes(4))
 
     def test_quadtimer_waits_for_external_edges(self):
         with self.machine("tianma"):

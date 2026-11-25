@@ -1,0 +1,31 @@
+Subject: [PATCH] hw/net: bcm43341: report authentication on association
+
+Report successful 802.11 authentication before the link and SSID events.
+FullMAC clients which track authentication independently from association
+need this event to complete an open-network join.
+
+---
+ hw/net/bcm43341.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hw/net/bcm43341.c b/hw/net/bcm43341.c
+index e190eae..e37a12f 100644
+--- a/hw/net/bcm43341.c
++++ b/hw/net/bcm43341.c
+@@ -215,6 +215,7 @@ static const struct {
+
+ /* events */
+ #define WLC_E_SET_SSID          0
++#define WLC_E_AUTH              3
+ #define WLC_E_DEAUTH_IND        6
+ #define WLC_E_LINK              16
+ #define WLC_E_SCAN_COMPLETE     26
+@@ -904,6 +905,8 @@ static void bcm_join_done(void *opaque)
+     s->cur = s->join_ap;
+     bssid = s->aps[s->cur].bssid;
+     s->associated = true;
++    bcm_send_event(s, WLC_E_AUTH, WLC_E_STATUS_SUCCESS, 0, 0,
++                   bssid, NULL, 0);
+     bcm_send_event(s, WLC_E_LINK, WLC_E_STATUS_SUCCESS, 0,
+                    WLC_EVENT_MSG_LINK, bssid, NULL, 0);
+     bcm_send_event(s, WLC_E_SET_SSID, WLC_E_STATUS_SUCCESS, 0, 0,
