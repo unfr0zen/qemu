@@ -1,0 +1,21 @@
+Subject: [PATCH] hw/i2c: reverse RT1061 wheel-to-swipe direction
+
+Convert increasing host wheel positions into negative Zirconium touch-bar
+swipes. Keep the reported wheel position and signed swipe saturation,
+and leave the input mapping of other machines unchanged.
+
+---
+diff --git a/hw/i2c/rt1061_lpi2c.c b/hw/i2c/rt1061_lpi2c.c
+index 11e6e1a..93c378a 100644
+--- a/hw/i2c/rt1061_lpi2c.c
++++ b/hw/i2c/rt1061_lpi2c.c
+@@ -313,7 +313,8 @@ static void touch_wheel_set(Object *obj, Visitor *v, const char *name,
+             error_setg(errp, "Touch report FIFO is full");
+             return;
+         }
+-        touch_report(s, 1, CLAMP(delta, INT16_MIN, INT16_MAX));
++        /* Zirconium's touch bar and the host wheel use opposite directions. */
++        touch_report(s, 1, CLAMP(-delta, INT16_MIN, INT16_MAX));
+         s->position = pos;
+     }
+ }

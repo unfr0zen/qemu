@@ -1,0 +1,108 @@
+Subject: [PATCH] hw/arm: route RT1061 piezo through FlexPWM2
+
+Drive the browser piezo from submodule 3 outputs A/B, with period and
+prescaler latching on its LDOK bit. Track independent and complementary
+compare edges, output masks, run state, and reset. Keep the FlexPWM1
+backlight output separate from audio.
+
+---
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 66aadc1..1d61fd6 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -105,8 +105,10 @@
+ #define PWM_INIT    0x02
+ #define PWM_CTRL2   0x04
+ #define PWM_CTRL    0x06
+-#define PWM_VAL0    0x0a
+ #define PWM_VAL1    0x0e
++#define PWM_VAL2    0x12
++#define PWM_VAL3    0x16
++#define PWM_SM_SIZE 0x60
+ #define PWM_OUTEN   0x180
+ #define PWM_MASK    0x182
+ #define PWM_MCTRL   0x188
+@@ -209,6 +211,7 @@ typedef struct Mimxrt1061PWM {
+     MemoryRegion iomem;
+     uint16_t regs[0x196 / 2];
+     uint32_t hz;
++    uint16_t waveforms;
+     qemu_irq piezo;
+ } Mimxrt1061PWM;
+
+@@ -928,7 +931,7 @@ static const MemoryRegionOps mimxrt1061_etc_ops = {
+     .valid = { .min_access_size = 4, .max_access_size = 4 },
+ };
+
+-/* The piezo is wired to FlexPWM1 submodule 0 output X. */
++/* The piezo is driven by FlexPWM2 submodule 3 outputs A and B. */
+ static uint64_t mimxrt1061_pwm_read(void *opaque, hwaddr off, unsigned size)
+ {
+     Mimxrt1061PWM *s = opaque;
+@@ -949,23 +952,36 @@ static void mimxrt1061_pwm_write(void *opaque, hwaddr off, uint64_t value,
+     reg[off / 2] = value;
+     if (off == PWM_MCTRL) {
+         /* LDOK applies the buffered period and prescaler at reload. */
+-        if (value & BIT(0)) {
+-            uint16_t init = reg[PWM_INIT / 2];
+-            uint16_t last = reg[PWM_VAL1 / 2] - init;
+-            uint16_t edge = reg[PWM_VAL0 / 2] - init;
+-            unsigned prescale = extract32(reg[PWM_CTRL / 2], 4, 3);
+-
+-            s->hz = edge < last ?
+-                (IPG_CLOCK_HZ >> prescale) / (last + 1) : 0;
++        if (s->piezo && (value & BIT(3))) {
++            unsigned sm = 3 * PWM_SM_SIZE;
++            uint16_t init = reg[(sm + PWM_INIT) / 2];
++            uint16_t last = reg[(sm + PWM_VAL1) / 2] - init;
++            unsigned prescale = extract32(reg[(sm + PWM_CTRL) / 2], 4, 3);
++
++            s->waveforms = 0;
++            for (int i = 0; i < 2; i++) {
++                uint16_t start = reg[(sm + PWM_VAL2 + i * 8) / 2] - init;
++                uint16_t stop = reg[(sm + PWM_VAL3 + i * 8) / 2] - init;
++                bool toggles = start <= last && stop <= last && start != stop;
++
++                if (i && !(reg[(sm + PWM_CTRL2) / 2] & BIT(13))) {
++                    /* Complementary B follows A, not VAL4/VAL5. */
++                    toggles = s->waveforms & BIT(11);
++                }
++                if (toggles) {
++                    s->waveforms |= BIT(11 - 4 * i);
++                }
++            }
++            s->hz = (IPG_CLOCK_HZ >> prescale) / (last + 1);
+         }
+         reg[off / 2] &= ~0xff; /* LDOK consumed, CLDOK is write-only */
+     }
+     if (off == PWM_MCTRL || off == PWM_OUTEN || off == PWM_MASK ||
+-        off == PWM_CTRL2) {
+-        bool enabled = (reg[PWM_MCTRL / 2] & BIT(8)) &&
+-                       (reg[PWM_OUTEN / 2] & BIT(0)) &&
+-                       !(reg[PWM_MASK / 2] & BIT(0)) &&
+-                       !(reg[PWM_CTRL2 / 2] & 3);
++        off == 3 * PWM_SM_SIZE + PWM_CTRL2) {
++        uint16_t outputs = reg[PWM_OUTEN / 2] & ~reg[PWM_MASK / 2] &
++                           s->waveforms;
++        bool enabled = (reg[PWM_MCTRL / 2] & BIT(11)) && outputs &&
++                       !(reg[(3 * PWM_SM_SIZE + PWM_CTRL2) / 2] & 3);
+
+         qemu_set_irq(s->piezo, enabled ? s->hz : 0);
+     }
+@@ -1690,6 +1706,7 @@ static void mimxrt1061_reset(void *opaque)
+     for (int i = 0; i < ARRAY_SIZE(s->pwm); i++) {
+         memset(s->pwm[i].regs, 0, sizeof(s->pwm[i].regs));
+         s->pwm[i].hz = 0;
++        s->pwm[i].waveforms = 0;
+         qemu_set_irq(s->pwm[i].piezo, 0);
+     }
+     memset(s->qtmr_regs, 0, sizeof(s->qtmr_regs));
+@@ -2043,7 +2060,7 @@ static void mimxrt1061_init(MachineState *machine)
+     board = qdev_new(TYPE_FLINTSTONE_BOARD);
+     qdev_realize_and_unref(board, NULL, &error_fatal);
+
+-    s->pwm[0].piezo = qdev_get_gpio_in_named(board, FLINTSTONE_BOARD_BEEPER, 0);
++    s->pwm[1].piezo = qdev_get_gpio_in_named(board, FLINTSTONE_BOARD_BEEPER, 0);
+     for (int i = 0; i < ARRAY_SIZE(s->pwm); i++) {
+         Mimxrt1061PWM *pwm = &s->pwm[i];
+         g_autofree char *name = g_strdup_printf("mimxrt1061.pwm%d", i + 1);

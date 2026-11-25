@@ -512,26 +512,32 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
 
     def test_piezo_tracks_guest_pwm(self):
         with self.machine("tianma", board_log=True) as root:
-            base = 0x403dc000
+            base = 0x403e0000
 
             def pwm(offset, value):
                 self.write(base + offset, value, "w")
 
-            pwm(0x02, -18750 & 0xffff)  # INIT
-            pwm(0x0e, 18749)            # VAL1, 37500 counts per period
-            pwm(0x06, 1 << 4)           # divide IPG by two
-            pwm(0x180, 1)               # enable PWM_X0
-            pwm(0x188, 0x101)           # run and load
+            pwm(0x122, 0)          # submodule 3 INIT
+            pwm(0x12e, 37499)      # VAL1, 37500 counts per period
+            pwm(0x126, 1 << 4)     # divide IPG by two
+            pwm(0x132, 0)          # A starts at VAL2
+            pwm(0x136, 18750)      # A ends at VAL3; complementary B follows A
+            pwm(0x180, 0x880)      # enable PWM_A3 and PWM_B3
+            pwm(0x188, 0x808)      # run and load submodule 3
             self.command("clock_step 3000000")
-            pwm(0x0e, 6249)             # buffered until LDOK
-            pwm(0x188, 0x101)           # 3000 Hz
-            pwm(0x182, 1)               # mask output
+            pwm(0x12e, 24999)      # buffered until submodule 3 LDOK
+            pwm(0x136, 12500)
+            pwm(0x188, 0x801)      # submodule 0 LDOK must not load submodule 3
+            pwm(0x188, 0x808)      # 3000 Hz
+            pwm(0x182, 0x800)      # B remains audible with A masked
+            pwm(0x182, 0x880)      # mask both outputs
             pwm(0x182, 0)
-            pwm(0x188, 0)               # stop counter
-            pwm(0x0e, 0)                # coincident compare edges, silent
-            pwm(0x188, 0x101)
-            pwm(0x0e, 18749)
-            pwm(0x188, 0x101)
+            pwm(0x188, 0)          # stop counter
+            pwm(0x136, 0)          # coincident compare edges, silent
+            pwm(0x188, 0x808)
+            pwm(0x12e, 37499)
+            pwm(0x136, 18750)
+            pwm(0x188, 0x808)
             self.monitor("system_reset")
 
             tones = [line.split() for line in (root / "board.log").read_text().splitlines()
@@ -540,7 +546,28 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
                              [0, 2000, 3000, 0, 3000, 0, 2000, 0])
             self.assertEqual(int(tones[2][3]) - int(tones[1][3]), 3000)
 
-    def test_power_monitor_pwm_run_and_stop(self):
+    def test_piezo_independent_b_output(self):
+        with self.machine("tianma", board_log=True) as root:
+            for offset, value in ((0x124, 1 << 13), (0x126, 1 << 4),
+                                  (0x12e, 37499), (0x13a, 0), (0x13e, 18750),
+                                  (0x180, 0x80), (0x188, 0x808),
+                                  (0x182, 0x80), (0x182, 0),
+                                  (0x13e, 0), (0x188, 0x808)):
+                self.write(0x403e0000 + offset, value, "w")
+            tones = [line.split()[2] for line in (root / "board.log").read_text().splitlines()
+                     if line.startswith("BEEPER o ")]
+            self.assertEqual(tones, ["0", "2000", "0", "2000", "0"])
+
+    def test_backlight_pwm_is_not_piezo(self):
+        with self.machine("tianma", board_log=True) as root:
+            for offset, value in ((0x02, 0), (0x06, 1 << 4), (0x0a, 18750),
+                                  (0x0e, 37499), (0x180, 1), (0x188, 0x101)):
+                self.write(0x403dc000 + offset, value, "w")
+            tones = [line.split()[2] for line in (root / "board.log").read_text().splitlines()
+                     if line.startswith("BEEPER o ")]
+            self.assertEqual(tones, ["0"])
+
+    def test_pwm_submodule_run_and_stop(self):
         with self.machine("tianma", board_log=True) as root:
             mctrl = 0x403e0188
             self.write(mctrl, 0x808, "w")  # load and start submodule 3
@@ -684,17 +711,25 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
     def test_wheel_report(self):
         with self.machine("tianma"):
             prop = {"path": "/machine", "property": "wheel-position"}
-            self.monitor("qom-set", **prop, value=-3)
-            self.assertEqual(self.monitor("qom-get", **prop), -3)
-            self.assertFalse(self.read(0x401c4008) & (1 << 29))
             i2c = 0x403fc000
             self.write(i2c + 0x10, 1)
-            for word in (0x410, 0, 0x411, 0x113, 0x200):
-                self.write(i2c + 0x60, word)
-            report = bytes(self.read(i2c + 0x70) for _ in range(20))
-            self.assertEqual(report[8], 1)
-            self.assertEqual(int.from_bytes(report[18:], "little", signed=True), -3)
-            self.assertTrue(self.read(0x401c4008) & (1 << 29))
+            for position, expected in ((-3, 3), (5, -8), (5, None),
+                                       (0x7fffffff, -32768), (-0x80000000, 32767),
+                                       (0, -32768)):
+                with self.subTest(position=position):
+                    self.monitor("qom-set", **prop, value=position)
+                    self.assertEqual(self.monitor("qom-get", **prop), position)
+                    if expected is None:
+                        self.assertTrue(self.read(0x401c4008) & (1 << 29))
+                        continue
+                    self.assertFalse(self.read(0x401c4008) & (1 << 29))
+                    for word in (0x410, 0, 0x411, 0x113, 0x200):
+                        self.write(i2c + 0x60, word)
+                    report = bytes(self.read(i2c + 0x70) for _ in range(20))
+                    self.assertEqual(report[8], 1)
+                    self.assertEqual(int.from_bytes(report[18:], "little", signed=True),
+                                     expected)
+                    self.assertTrue(self.read(0x401c4008) & (1 << 29))
 
     def test_i2c_dma_request(self):
         with self.machine("tianma"):

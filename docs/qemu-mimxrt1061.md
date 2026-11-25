@@ -15,7 +15,9 @@ Add `--ui` for the browser display and LPUART1 console at
 the charcoal housing and 320 × 240 landscape display with the
 CPU held in reset. Add `--panel boe` to select the BOE strap instead of
 Tianma. The browser maps face clicks and wheel movements to the thermostat's
-touch-bar tap and swipe reports. Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
+touch-bar tap and swipe reports. For zirconium, increasing `wheel-position`
+produces a negative touch-bar swipe; this mapping is local to RT1061.
+Direct QEMU launches use `-M mimxrt1061,panel=boe`. The
 firmware launcher uses `-icount shift=4,align=off,sleep=on` to service
 short GPT compare deadlines. Browser firmware boots use shift 7 for the
 first 260 million instructions after power-on or software reset. QEMU then
@@ -25,8 +27,10 @@ override this timing. With configured zirconium 2.2-9 firmware, click the
 face once to wake the temperature dial when the display is asleep.
 
 Click **sound off** above the display to enable browser audio. The browser
-plays the frequency and duration programmed on FlexPWM1 output X0 using a
-fixed-volume square wave. Click **sound on** to mute it.
+plays the frequency and duration programmed on FlexPWM2 submodule 3 outputs
+A/B using a fixed-volume square wave. Complementary B follows the A compare
+edges; the period and prescaler latch on submodule 3 LDOK. FlexPWM1's
+backlight output does not produce audio. Click **sound on** to mute it.
 
 LPUART1 is the console. Use Ctrl-A X to quit. For instruction tracing, add
 `-d in_asm,guest_errors -D rt1061.log`. For GDB, add `-S -gdb tcp::1234`.
