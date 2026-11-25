@@ -1,5 +1,6 @@
 """RT1061 room inputs over the common backplate HTTP API."""
 import json
+import importlib.util
 from pathlib import Path
 import sys
 import threading
@@ -17,7 +18,7 @@ class FakeQmp:
     def __init__(self):
         self.values = {"backplate-temperature-raw": 0x6200,
                        "backplate-humidity-raw": 0x8000, "adc2-input0": 3768,
-                       "backplate-visible-raw": 200}
+                       "backplate-visible-raw": 200, "c-wire-millivolts": 24000}
         self.writes = []
         self.fail = False
 
@@ -50,6 +51,31 @@ class Rt1061BackplateTests(unittest.TestCase):
         self.assertAlmostEqual(state["battery_mv"], 2800, delta=1)
         self.qmp.values["backplate-humidity-raw"] = 0
         self.assertEqual(self.bp.control({})["rh"], 0)
+
+    def test_c_wire_supply(self):
+        self.assertEqual(self.bp.control({})["c_wire_mv"], 24000)
+        for voltage in (0, 24000, 60000):
+            self.assertEqual(self.bp.control({"c_wire_mv": voltage})["c_wire_mv"], voltage)
+            self.assertEqual(self.qmp.writes[-1], ("c-wire-millivolts", voltage))
+        for value in (-1, 60001, True, "24000", float("nan")):
+            before = len(self.qmp.writes)
+            self.assertIn("error", self.bp.control({"c_wire_mv": value}))
+            self.assertEqual(len(self.qmp.writes), before)
+
+    def test_launcher_powers_common_wire_only_for_firmware(self):
+        path = Path(__file__).resolve().parents[1] / "boards/mimxrt1061/launch.py"
+        spec = importlib.util.spec_from_file_location("rt1061_launch", path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        for flash in ([], ["--flash", "fixture.bin"]):
+            with self.subTest(flash=flash):
+                argv = ["launch.py", "--qemu", "qemu-system-arm", "--ui", *flash]
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(launcher, "launch_ui", return_value=0) as run:
+                    self.assertEqual(launcher.main(), 0)
+                command = run.call_args.args[0]
+                machine = command[command.index("-M") + 1]
+                self.assertEqual("c-wire-millivolts=24000" in machine, bool(flash))
 
     def test_light_channel(self):
         state = self.bp.control({"als": 1234})

@@ -1,0 +1,400 @@
+Subject: [PATCH] hw/arm: model RT1061 paired C-wire sense and radar startup
+
+Expose a millivolt input which updates both common-wire sense ADC channels
+atomically, independently of the battery and supply monitors. Keep the
+physical supply across guest reset.
+
+Provide the LPSPI1 master and radar identity/configuration register bank
+used during powered startup. Transfers drive receive/transmit DMA requests
+and completion status instead of leaving the guest waiting indefinitely.
+The radar model does not generate presence or ranging measurements.
+
+---
+ MAINTAINERS           |   1 +
+ hw/arm/Kconfig        |   1 +
+ hw/arm/mimxrt1061.c   |  49 ++++++++++
+ hw/ssi/meson.build    |   2 +
+ hw/ssi/rt1061_lpspi.c | 253 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 306 insertions(+)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8c0842f..0cadecd 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -908,6 +908,7 @@ F: hw/arm/mimxrt1061.c
+ F: hw/display/rt1061_dbi.c
+ F: hw/dma/rt1061_edma.c
+ F: hw/i2c/rt1061_lpi2c.c
++F: hw/ssi/rt1061_lpspi.c
+ 
+ MCIMX6UL EVK / i.MX6ul
+ M: Peter Maydell <peter.maydell@linaro.org>
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 1c6a886..588eed7 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -94,6 +94,7 @@ config MIMXRT1061
+     select IMX
+     select NEST_BOARD
+     select SDHCI
++    select SSI
+     select UNIMP
+ 
+ config MPS3R
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 6ae5d71..03128db 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -6,6 +6,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "qemu/timer.h"
+ #include "qemu/bitops.h"
+ #include "qemu/error-report.h"
+@@ -32,6 +33,7 @@
+ #include "hw/net/bcm43341.h"
+ #include "hw/sd/sd.h"
+ #include "hw/sd/sdhci.h"
++#include "hw/ssi/ssi.h"
+ #include "hw/timer/imx_gpt.h"
+ #include "net/net.h"
+ #include "system/address-spaces.h"
+@@ -1940,6 +1942,20 @@ static void mimxrt1061_init(MachineState *machine)
+ 
+     s->uart[0].rx_dma = qdev_get_gpio_in_named(DEVICE(edma), "request", 3);
+     s->uart[1].rx_dma = qdev_get_gpio_in_named(DEVICE(edma), "request", 5);
++    {
++        SysBusDevice *spi = SYS_BUS_DEVICE(qdev_new("rt1061-lpspi"));
++
++        sysbus_realize_and_unref(spi, &error_fatal);
++        sysbus_mmio_map(spi, 0, 0x40394000);
++        sysbus_connect_irq(spi, 0, qdev_get_gpio_in(armv7m, 32));
++        sysbus_connect_irq(spi, 1,
++                           qdev_get_gpio_in_named(DEVICE(edma), "request", 14));
++        sysbus_connect_irq(spi, 2,
++                           qdev_get_gpio_in_named(DEVICE(edma), "request", 13));
++        ssi_create_peripheral((SSIBus *)qdev_get_child_bus(DEVICE(spi), "ssi"),
++                              "rt1061-radar");
++    }
++
+     mimxrt1061_init_i2c(machine, armv7m, DEVICE(edma), board, touch_irq);
+ 
+     memory_region_init_io(&s->adc_etc, OBJECT(s), &mimxrt1061_etc_ops, s,
+@@ -1977,6 +1993,36 @@ static void mimxrt1061_set_ocotp(Object *obj, const char *value, Error **errp)
+     s->ocotp_file = g_strdup(value);
+ }
+ 
++/* Both ends of the common-wire sense path see the same connected supply. */
++#define C_WIRE_MV_SCALE 0xecbe7
++
++static void mimxrt1061_get_c_wire(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(obj);
++    uint32_t mv = MIN(s->adc[1].input[4], 4095) * C_WIRE_MV_SCALE / 65536;
++
++    visit_type_uint32(v, name, &mv, errp);
++}
++
++static void mimxrt1061_set_c_wire(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(obj);
++    uint32_t mv, raw;
++
++    if (!visit_type_uint32(v, name, &mv, errp)) {
++        return;
++    }
++    if (mv > 60000) {
++        error_setg(errp, "c-wire-millivolts must be between 0 and 60000");
++        return;
++    }
++    raw = ((uint64_t)mv * 65536 + C_WIRE_MV_SCALE / 2) / C_WIRE_MV_SCALE;
++    s->adc[0].input[7] = raw;
++    s->adc[1].input[4] = raw;
++}
++
+ static void mimxrt1061_instance_init(Object *obj)
+ {
+     Mimxrt1061MachineState *s = MIMXRT1061_MACHINE(obj);
+@@ -1997,6 +2043,9 @@ static void mimxrt1061_instance_init(Object *obj)
+      * healthy unit. A machine property can still override it.
+      */
+     s->adc[1].input[0] = 3768;
++    object_property_add(obj, "c-wire-millivolts", "uint32",
++                         mimxrt1061_get_c_wire, mimxrt1061_set_c_wire,
++                         NULL, NULL);
+ }
+ 
+ static void mimxrt1061_finalize(Object *obj)
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index 3466029..cc8b770 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -14,3 +14,5 @@ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3_mcspi.c'))
++
++system_ss.add(when: 'CONFIG_MIMXRT1061', if_true: files('rt1061_lpspi.c'))
+diff --git a/hw/ssi/rt1061_lpspi.c b/hw/ssi/rt1061_lpspi.c
+new file mode 100644
+index 0000000..0d6e436
+--- /dev/null
++++ b/hw/ssi/rt1061_lpspi.c
+@@ -0,0 +1,253 @@
++/*
++ * i.MX RT1061 LPSPI and zirconium radar register interface.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "hw/ssi/ssi.h"
++
++#define TYPE_RT1061_LPSPI "rt1061-lpspi"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Lpspi, RT1061_LPSPI)
++
++#define CR  0x10
++#define SR  0x14
++#define IER 0x18
++#define DER 0x1c
++#define FCR 0x58
++#define FSR 0x5c
++#define TCR 0x60
++#define TDR 0x64
++#define RSR 0x70
++#define RDR 0x74
++#define MEN BIT(0)
++#define TDF BIT(0)
++#define RDF BIT(1)
++#define FIFO_DEPTH 16
++
++struct Rt1061Lpspi {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    SSIBus *bus;
++    qemu_irq irq, tx_dma, rx_dma;
++    uint32_t regs[0x80 / 4];
++    uint32_t rx[FIFO_DEPTH];
++    unsigned int head, count;
++};
++
++static uint32_t lpspi_status(Rt1061Lpspi *s)
++{
++    unsigned int watermark = extract32(s->regs[FCR / 4], 16, 4);
++
++    return s->regs[SR / 4] |
++           (s->count < FIFO_DEPTH ? TDF : 0) |
++           (s->count > watermark ? RDF : 0);
++}
++
++static void lpspi_update(Rt1061Lpspi *s)
++{
++    uint32_t status = lpspi_status(s);
++    bool enabled = s->regs[CR / 4] & MEN;
++
++    qemu_set_irq(s->irq, enabled && (status & s->regs[IER / 4]));
++    qemu_set_irq(s->tx_dma, enabled && (status & s->regs[DER / 4] & TDF));
++    qemu_set_irq(s->rx_dma, enabled && (status & s->regs[DER / 4] & RDF));
++}
++
++static void lpspi_reset(DeviceState *dev)
++{
++    Rt1061Lpspi *s = RT1061_LPSPI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->head = s->count = 0;
++    lpspi_update(s);
++}
++
++static uint64_t lpspi_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Rt1061Lpspi *s = opaque;
++    uint32_t value;
++
++    switch (offset) {
++    case 0x00: /* VERID */
++        return 0x01000004;
++    case 0x04: /* PARAM: log2 FIFO depths. */
++        return 0x0404;
++    case SR:
++        return lpspi_status(s);
++    case FSR:
++        return s->count << 16;
++    case RSR:
++        return s->count ? 0 : BIT(1);
++    case RDR:
++        if (!s->count) {
++            return 0;
++        }
++        value = s->rx[s->head];
++        s->head = (s->head + 1) % FIFO_DEPTH;
++        s->count--;
++        lpspi_update(s);
++        return value;
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void lpspi_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned size)
++{
++    Rt1061Lpspi *s = opaque;
++
++    switch (offset) {
++    case CR:
++        if (value & BIT(1)) {
++            lpspi_reset(DEVICE(s));
++            return;
++        }
++        if (value & BIT(9)) { /* RRF */
++            s->head = s->count = 0;
++        }
++        s->regs[offset / 4] = value & ~(BIT(8) | BIT(9));
++        break;
++    case SR:
++        s->regs[offset / 4] &= ~value;
++        break;
++    case TDR:
++        if (!(s->regs[CR / 4] & MEN)) {
++            break;
++        }
++        if (s->count == FIFO_DEPTH) {
++            s->regs[SR / 4] |= BIT(12); /* REF */
++        } else {
++            unsigned int bits = MIN((s->regs[TCR / 4] & 0xfff) + 1, 32);
++            uint32_t mask = bits == 32 ? UINT32_MAX : (1u << bits) - 1;
++            unsigned int tail = (s->head + s->count) % FIFO_DEPTH;
++
++            s->rx[tail] = ssi_transfer(s->bus, value & mask) & mask;
++            s->count++;
++            s->regs[SR / 4] |= BIT(8) | BIT(9) | BIT(10);
++        }
++        break;
++    default:
++        s->regs[offset / 4] = value;
++        break;
++    }
++    lpspi_update(s);
++}
++
++static const MemoryRegionOps lpspi_ops = {
++    .read = lpspi_read,
++    .write = lpspi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void lpspi_init(Object *obj)
++{
++    Rt1061Lpspi *s = RT1061_LPSPI(obj);
++    SysBusDevice *bus = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &lpspi_ops, s,
++                          TYPE_RT1061_LPSPI, sizeof(s->regs));
++    sysbus_init_mmio(bus, &s->iomem);
++    sysbus_init_irq(bus, &s->irq);
++    sysbus_init_irq(bus, &s->tx_dma);
++    sysbus_init_irq(bus, &s->rx_dma);
++    s->bus = ssi_create_bus(DEVICE(obj), "ssi");
++}
++
++static void lpspi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "i.MX RT1061 LPSPI master";
++    device_class_set_legacy_reset(dc, lpspi_reset);
++}
++
++/*
++ * The firmware uses four-byte, MSB-first register transactions to initialize
++ * the radar: address/write bit, then a 24-bit value. This models its identity
++ * and configuration register bank only; no ranging or presence data is
++ * generated. Keeping it separate from LPSPI also exercises real TX/RX DMA.
++ */
++#define TYPE_RT1061_RADAR "rt1061-radar"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Radar, RT1061_RADAR)
++
++struct Rt1061Radar {
++    SSIPeripheral parent_obj;
++    uint32_t regs[128];
++    uint32_t value;
++    uint8_t command, position;
++};
++
++static uint32_t radar_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    Rt1061Radar *s = RT1061_RADAR(dev);
++    uint32_t reply = 0;
++    unsigned int reg;
++
++    if (!s->position) {
++        s->command = value;
++        s->value = 0;
++    } else {
++        reg = s->command >> 1;
++        if (s->command & 1) {
++            s->value = (s->value << 8) | (value & 0xff);
++            if (s->position == 3 && reg != 2) {
++                s->regs[reg] = s->value;
++            }
++        } else {
++            reply = s->regs[reg] >> (8 * (3 - s->position));
++        }
++    }
++    s->position = (s->position + 1) % 4;
++    return reply & 0xff;
++}
++
++static void radar_reset(DeviceState *dev)
++{
++    Rt1061Radar *s = RT1061_RADAR(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[2] = 0x000303; /* CHIP_ID: supported device and revision. */
++    s->position = s->command = 0;
++    s->value = 0;
++}
++
++static void radar_realize(SSIPeripheral *dev, Error **errp)
++{
++    radar_reset(DEVICE(dev));
++}
++
++static void radar_class_init(ObjectClass *klass, const void *data)
++{
++    SSIPeripheralClass *sc = SSI_PERIPHERAL_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc =
++        "RT1061 radar identity and configuration registers";
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), radar_reset);
++    sc->realize = radar_realize;
++    sc->transfer = radar_transfer;
++    sc->cs_polarity = SSI_CS_NONE;
++}
++
++static const TypeInfo lpspi_types[] = {
++    {
++        .name = TYPE_RT1061_LPSPI,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(Rt1061Lpspi),
++        .instance_init = lpspi_init,
++        .class_init = lpspi_class_init,
++    }, {
++        .name = TYPE_RT1061_RADAR,
++        .parent = TYPE_SSI_PERIPHERAL,
++        .instance_size = sizeof(Rt1061Radar),
++        .class_init = radar_class_init,
++    },
++};
++
++DEFINE_TYPES(lpspi_types)

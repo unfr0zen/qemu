@@ -261,10 +261,11 @@ class Rt1061Backplate:
         "temp": "backplate-temperature-raw",
         "rh": "backplate-humidity-raw",
         "battery_mv": "adc2-input0",
+        "c_wire_mv": "c-wire-millivolts",
         "als": "backplate-visible-raw",
     }
     LIMITS = {"temp": (-45, 130), "rh": (0, 100), "battery_mv": (0, 3299),
-              "als": (0, 65535)}
+              "c_wire_mv": (0, 60000), "als": (0, 65535)}
 
     def __init__(self, qmp):
         self.qmp = qmp
@@ -302,6 +303,8 @@ class Rt1061Backplate:
                         sample = min(65535, round(value * 65536 / 100))
                     elif key == "battery_mv":
                         sample = round(value * 4096 / 3300)
+                    elif key == "c_wire_mv":
+                        sample = round(value)
                     else:
                         sample = value
                     result = self.qmp.execute("qom-set", {
@@ -316,7 +319,7 @@ class Rt1061Backplate:
                 "temp": round(-45 + 175 * raw["temp"] / 65536, 3),
                 "rh": round(100 * raw["rh"] / 65536, 3),
                 "battery_mv": round(3300 * raw["battery_mv"] / 4096),
-                "als": raw["als"]}
+                "c_wire_mv": raw["c_wire_mv"], "als": raw["als"]}
 
 
 def srec_image(records):

@@ -288,6 +288,101 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
             start_read(0x94, 8)
             self.assertEqual(bytes(self.read(base + 0x70) for _ in range(8)), bytes(8))
 
+    def test_c_wire_supply_updates_both_sense_channels(self):
+        with self.machine("tianma"):
+            prop = {"path": "/machine", "property": "c-wire-millivolts"}
+            self.assertEqual(self.monitor("qom-get", **prop), 0)
+            battery = self.monitor("qom-get", path="/machine", property="adc2-input0")
+            for millivolts in (24000, 0, 60000):
+                self.monitor("qom-set", **prop, value=millivolts)
+                raw = (millivolts * 65536 + 0xecbe7 // 2) // 0xecbe7
+                for channel in ("adc1-input7", "adc2-input4"):
+                    self.assertEqual(self.monitor("qom-get", path="/machine",
+                                                  property=channel), raw)
+                self.assertAlmostEqual(self.monitor("qom-get", **prop), millivolts,
+                                       delta=8)
+                # Read both actual guest ADC results, not just QOM inputs.
+                for adc, channel in ((0x400c4000, 7), (0x400c8000, 4)):
+                    self.write(adc + 0x44, 2 << 2)
+                    self.write(adc, channel)
+                    self.assertEqual(self.read(adc + 0x24), raw)
+            for value in (-1, 60001):
+                self.qmp.write(json.dumps({"execute": "qom-set", "arguments": {
+                    **prop, "value": value}}).encode() + b"\n")
+                while True:
+                    reply = json.loads(self.qmp.readline())
+                    if "event" not in reply:
+                        break
+                self.assertIn("error", reply)
+                self.assertAlmostEqual(self.monitor("qom-get", **prop), 60000, delta=8)
+            self.monitor("system_reset")
+            self.assertAlmostEqual(self.monitor("qom-get", **prop), 60000, delta=8)
+            self.assertEqual(self.monitor("qom-get", path="/machine",
+                                          property="adc2-input0"), battery)
+
+    def test_radar_registers_and_lpspi_fifo(self):
+        with self.machine("tianma"):
+            spi = 0x40394000
+            self.write(spi + 0x60, 7)
+            self.write(spi + 0x10, 1)
+
+            def transfer(command):
+                for byte in command:
+                    self.write(spi + 0x64, byte, "b")
+                return bytes(int(self.command(f"readb {spi + 0x74:#x}")[1], 16)
+                             for _ in command)
+
+            self.assertEqual(transfer(bytes.fromhex("04000000")),
+                             bytes.fromhex("00000303"))
+            transfer(bytes.fromhex("19123456"))  # write 24-bit register 12
+            self.assertEqual(transfer(bytes.fromhex("18000000")),
+                             bytes.fromhex("00123456"))
+            transfer(bytes.fromhex("05000000"))  # CHIP_ID is read-only
+            self.assertEqual(transfer(bytes.fromhex("04000000")),
+                             bytes.fromhex("00000303"))
+            self.assertEqual(self.read(spi + 0x5c), 0)
+            self.assertEqual(self.read(spi + 0x70), 2)
+            self.assertEqual(self.read(spi + 0x14) & 0x700, 0x700)
+            self.write(spi + 0x14, 0x700)
+            self.assertEqual(self.read(spi + 0x14) & 0x700, 0)
+            self.monitor("system_reset")
+            self.write(spi + 0x60, 7)
+            self.write(spi + 0x10, 1)
+            self.assertEqual(transfer(bytes.fromhex("18000000")), bytes(4))
+            for _ in range(17):
+                self.write(spi + 0x64, 0)
+            self.assertEqual(self.read(spi + 0x5c), 16 << 16)
+            self.assertTrue(self.read(spi + 0x14) & (1 << 12))
+            self.write(spi + 0x10, 2)
+            self.assertEqual(self.read(spi + 0x5c), 0)
+            self.assertEqual(self.read(spi + 0x1c), 0)
+
+    def test_lpspi_radar_completes_dma(self):
+        with self.machine("tianma"):
+            spi = 0x40394000
+            self.write(spi + 0x60, 7)
+            self.write(spi + 0x10, 1)
+            self.write(0x20200000, 4)  # CHIP_ID read, MSB-first bytes 04 00 00 00
+            for channel, source, dest, soff, doff in (
+                    (5, 0x20200000, spi + 0x64, 1, 0),
+                    (7, spi + 0x74, 0x20200100, 0, 1)):
+                tcd = 0x400e9000 + channel * 32
+                self.write(tcd, source)
+                self.write(tcd + 4, soff)
+                self.write(tcd + 8, 1)
+                self.write(tcd + 0x10, dest)
+                self.write(tcd + 0x14, (4 << 16) | doff)
+                self.write(tcd + 0x1c, (4 << 16) | 0x0a)
+            self.write(0x400ec000 + 5 * 4, 0x8000000e)
+            self.write(0x400ec000 + 7 * 4, 0x8000000d)
+            self.write(spi + 0x1c, 3)
+            self.write(0x400e800c, (1 << 5) | (1 << 7))
+            self.command("clock_step 1000000")
+            self.assertEqual(self.read(0x20200100), 0x03030000)
+            self.assertEqual(self.read(0x400e8024), (1 << 5) | (1 << 7))
+            self.assertEqual(self.read(0x400e800c), 0)
+            self.assertEqual(self.read(spi + 0x5c), 0)
+
     def test_companion_interfaces(self):
         with self.machine("tianma"):
             self.write(0x400c8044, 2 << 2)

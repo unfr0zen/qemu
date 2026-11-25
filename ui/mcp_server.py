@@ -1056,9 +1056,12 @@ TOOLS = {
                  schema({"time": d(STR, "+40m, -2h, +90s, +1d; HH:MM[:SS] today; YYYY-MM-DD HH:MM[:SS]; or host to match the host's clock")},
                         ["time"])),
     "backplate": (t_backplate, "The simulated backplate's room and wiring, changed while running; with no arguments, its state "
-                  "(also the circuits the unit has switched on). The room drifts to ambient over room_tau and heats/cools at the rates while switched.",
+                  "(also the circuits the unit has switched on). The room drifts to ambient over room_tau and heats/cools at the rates while switched. "
+                  "RT1061 supports temp, rh, als, battery_mv and c_wire_mv only; c_wire_mv changes both C-wire sense inputs, not stored diagnostics.",
                   schema({"temp": d(NUM, "the room now, degrees C"),
                           "rh": d(NUM, "relative humidity, %"),
+                          "c_wire_mv": d(NUM, "RT1061 C-wire supply, 0 to 60000 mV; 0 removes electrical power"),
+                          "battery_mv": d(NUM, "RT1061 battery sense, 0 to 3299 mV"),
                           "ambient": d(NUM, "where the room drifts with nothing on, degrees C"),
                           "heat_rate": d(NUM, "degrees C an hour while heating"),
                           "cool_rate": d(NUM, "degrees C an hour while cooling"),

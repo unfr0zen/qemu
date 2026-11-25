@@ -82,8 +82,9 @@ def main():
 
     machine = f"mimxrt1061,panel={args.panel}"
     if args.ui and args.flash:
-        # The installed thermostat has 24 V at both HVAC supply monitors.
-        machine += ",adc1-input15=1660,adc2-input1=1660"
+        # Supply monitors and the paired C-wire sense path are powered.
+        machine += (",adc1-input15=1660,adc2-input1=1660"
+                    ",c-wire-millivolts=24000")
     if args.ocotp:
         machine += ",ocotp=" + str(Path(args.ocotp).resolve()).replace(",", ",,")
     command = [args.qemu, "-M", machine]

@@ -95,8 +95,40 @@ Sensirion CRC-8 bytes and stay latched throughout each I2C read transaction.
 Values describe physical inputs, survive guest resets within the process,
 and return to defaults when QEMU restarts.
 
+### C-wire power
+
+Browser firmware boots supply 24 V to the common-wire sensing path. The
+`c-wire-millivolts` machine property updates both ADC1 input 7 and ADC2 input
+4 together; these are separate from the battery input and HVAC supply
+monitors. Setting just one sense input does not model a healthy common wire.
+The firmware performs its normal electrical-connection and power checks;
+no diagnostic flag or saved power-test result is forced.
+
+The `/backplate` field `c_wire_mv` sets this supply from 0 to 60000 mV.
+Zero simulates an electrically unpowered C wire without removing its
+mechanical connection. Readback is quantized to the 12-bit ADC input.
+
+```sh
+# Healthy C-wire power.
+curl -s http://127.0.0.1:8075/backplate \
+  -H 'Content-Type: application/json' -d '{"c_wire_mv":24000}'
+# Negative control: remove C-wire power and allow the guest to detect it.
+curl -s http://127.0.0.1:8075/backplate \
+  -H 'Content-Type: application/json' -d '{"c_wire_mv":0}'
+```
+
+The powered firmware also initializes the radar over LPSPI1 at `0x40394000`.
+The controller transfers bytes through the SSI bus and drives eDMA request
+14 (TX), request 13 (RX), and IRQ 32. The radar device models its supported
+identity and 24-bit configuration registers so initialization and DMA finish.
+It does not produce ranging, motion, or presence measurements. Electrical
+C-wire detection is not a full HVAC load test: the SSR controllers and
+load-response behavior remain unmodeled, and other equipment or stored
+power-test recommendations can remain.
+
 The QOM properties on `/machine` are `backplate-temperature-raw`,
-`backplate-humidity-raw`, `backplate-visible-raw`, and `adc2-input0`.
+`backplate-humidity-raw`, `backplate-visible-raw`, `adc2-input0` (battery),
+and `c-wire-millivolts` (paired C-wire sense).
 An older QEMU binary without
 the sensor properties returns an error rather than accepting a partial
 backplate update.
