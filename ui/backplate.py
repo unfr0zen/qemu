@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
-Fake backplate (sensor) MCU for the Nest Display-3.4 emulation.
+Backplate controls for UART-based Nest boards and the RT1061 room sensors.
 
-The product's front unit talks to the MCU on its wall backplate over a
+Rt1061Backplate is used in-process by ui.py: it changes the SHTC temperature
+and humidity inputs, light samples and the battery ADC through QMP. It does
+not emulate a UART MCU, wiring detection or HVAC relay feedback for that board.
+
+The UART product's front unit talks to the MCU on its wall backplate over a
 UART (the board's "sensor MCU" serial, /dev/ttysensormcu0 = UART6; the
 backplate owns the ambient light sensor, PIR, proximity, touch and
 temperature inputs). nlclient keeps the panel asleep until the ALS
@@ -243,6 +247,76 @@ BOARDS = {
     "diamond": (J49_MODEL, J49_MONO, J49_BSL, "TFE (BP_D2", True),
     "onyx": (ONYX_MODEL, ONYX_MONO, ONYX_BSL, "TFE (BP_ONYX", False),
 }
+
+
+class Rt1061Backplate:
+    """Room inputs for zirconium's I2C sensor and battery ADC, via QMP.
+
+    This board does not use the UART backplate protocol. Values are read back
+    from QEMU rather than cached so resets and other QMP clients stay visible.
+    Wiring, presence and HVAC relay feedback are not modeled here.
+    """
+
+    PROPERTIES = {
+        "temp": "backplate-temperature-raw",
+        "rh": "backplate-humidity-raw",
+        "battery_mv": "adc2-input0",
+        "als": "backplate-visible-raw",
+    }
+    LIMITS = {"temp": (-45, 130), "rh": (0, 100), "battery_mv": (0, 3299),
+              "als": (0, 65535)}
+
+    def __init__(self, qmp):
+        self.qmp = qmp
+        self.lock = threading.Lock()
+
+    def _get(self, key):
+        result = self.qmp.execute("qom-get", {
+            "path": "/machine", "property": self.PROPERTIES[key]})
+        if "error" in result:
+            raise ValueError(result["error"]["desc"])
+        return result["return"]
+
+    def control(self, want):
+        if not isinstance(want, dict):
+            return {"error": "a JSON object is required"}
+        unknown = set(want) - self.PROPERTIES.keys()
+        if unknown:
+            return {"error": "unsupported on mimxrt1061: " + ", ".join(sorted(unknown))}
+        for key, value in want.items():
+            if key == "als" and type(value) is not int:
+                return {"error": f"{key}: an integer from 0 to 65535"}
+            low, high = self.LIMITS[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not low <= value <= high or not math.isfinite(value)):
+                return {"error": f"{key}: a finite number from {low} to {high}"}
+        with self.lock:
+            try:
+                # Probe all properties before changing anything: older binaries
+                # must fail clearly rather than accept a partial update.
+                raw = {key: self._get(key) for key in self.PROPERTIES}
+                for key, value in want.items():
+                    if key == "temp":
+                        sample = min(65535, round((value + 45) * 65536 / 175))
+                    elif key == "rh":
+                        sample = min(65535, round(value * 65536 / 100))
+                    elif key == "battery_mv":
+                        sample = round(value * 4096 / 3300)
+                    else:
+                        sample = value
+                    result = self.qmp.execute("qom-set", {
+                        "path": "/machine", "property": self.PROPERTIES[key],
+                        "value": sample})
+                    if "error" in result:
+                        raise ValueError(result["error"]["desc"])
+                    raw[key] = self._get(key)
+            except ValueError as error:
+                return {"error": str(error)}
+        return {"board": "mimxrt1061", "supported": list(self.PROPERTIES),
+                "temp": round(-45 + 175 * raw["temp"] / 65536, 3),
+                "rh": round(100 * raw["rh"] / 65536, 3),
+                "battery_mv": round(3300 * raw["battery_mv"] / 4096),
+                "als": raw["als"]}
 
 
 def srec_image(records):

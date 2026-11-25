@@ -1,0 +1,193 @@
+Subject: [PATCH] hw/i2c: expose RT1061 backplate sensor inputs
+
+Expose temperature, humidity and light sample inputs through machine QOM
+properties. Latch each I2C measurement transaction, calculate SHTC CRCs,
+and report light measurements ready for the firmware to consume.
+
+---
+ hw/arm/mimxrt1061.c   | 15 +++++++--
+ hw/i2c/rt1061_lpi2c.c | 89 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 94 insertions(+), 10 deletions(-)
+
+diff --git a/hw/arm/mimxrt1061.c b/hw/arm/mimxrt1061.c
+index 388ac21..6ae5d71 100644
+--- a/hw/arm/mimxrt1061.c
++++ b/hw/arm/mimxrt1061.c
+@@ -1737,9 +1737,20 @@ static void mimxrt1061_init_i2c(MachineState *machine, DeviceState *armv7m,
+             I2CBus *i2c = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
+ 
+             if (instances[i] == 3) {
++                I2CSlave *sensor = i2c_slave_create_simple(i2c,
++                                                          "rt1061-shtc", 0x70);
++
++                object_property_add_alias(OBJECT(machine),
++                                          "backplate-temperature-raw",
++                                          OBJECT(sensor), "temperature-raw");
++                object_property_add_alias(OBJECT(machine),
++                                          "backplate-humidity-raw",
++                                          OBJECT(sensor), "humidity-raw");
+                 i2c_slave_create_simple(i2c, "rt1061-power", 0x36);
+-                i2c_slave_create_simple(i2c, "rt1061-shtc", 0x70);
+-                i2c_slave_create_simple(i2c, "rt1061-als", 0x39);
++                sensor = i2c_slave_create_simple(i2c, "rt1061-als", 0x39);
++                object_property_add_alias(OBJECT(machine),
++                                          "backplate-visible-raw",
++                                          OBJECT(sensor), "visible-raw");
+             } else {
+                 DeviceState *touch = DEVICE(i2c_slave_create_simple(
+                     i2c, "rt1061-touch", 0x08));
+diff --git a/hw/i2c/rt1061_lpi2c.c b/hw/i2c/rt1061_lpi2c.c
+index d9b4952..11e6e1a 100644
+--- a/hw/i2c/rt1061_lpi2c.c
++++ b/hw/i2c/rt1061_lpi2c.c
+@@ -419,9 +419,27 @@ OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Shtc, RT1061_SHTC)
+ struct Rt1061Shtc {
+     I2CSlave parent_obj;
+     uint16_t command;
++    uint16_t temperature;
++    uint16_t humidity;
++    uint8_t sample[6];
+     uint8_t position;
+ };
+ 
++static void shtc_sample(uint8_t *sample, uint16_t value)
++{
++    uint8_t crc = 0xff;
++
++    sample[0] = value >> 8;
++    sample[1] = value;
++    for (int i = 0; i < 2; i++) {
++        crc ^= sample[i];
++        for (int bit = 0; bit < 8; bit++) {
++            crc = (crc << 1) ^ ((crc & 0x80) ? 0x31 : 0);
++        }
++    }
++    sample[2] = crc;
++}
++
+ static int shtc_event(I2CSlave *slave, enum i2c_event event)
+ {
+     Rt1061Shtc *s = RT1061_SHTC(slave);
+@@ -429,6 +447,8 @@ static int shtc_event(I2CSlave *slave, enum i2c_event event)
+     if (event == I2C_START_SEND) {
+         s->command = 0;
+     } else if (event == I2C_START_RECV) {
++        shtc_sample(s->sample, s->temperature);
++        shtc_sample(s->sample + 3, s->humidity);
+         s->position = 0;
+     }
+     return 0;
+@@ -444,19 +464,29 @@ static int shtc_send(I2CSlave *slave, uint8_t value)
+ 
+ static uint8_t shtc_recv(I2CSlave *slave)
+ {
+-    /* Each big-endian sample includes its Sensirion CRC-8. */
+-    static const uint8_t sample[] = { 0x62, 0, 0xd, 0x80, 0, 0xa2 };
+     Rt1061Shtc *s = RT1061_SHTC(slave);
+     unsigned int pos = s->position;
+ 
+-    if (pos >= sizeof(sample)) {
++    if (pos >= sizeof(s->sample)) {
+         return 0xff;
+     }
+     s->position++;
+     if (s->command == 0x5c24 || s->command == 0x58e0) {
+-        pos = (pos + 3) % sizeof(sample);
++        pos = (pos + 3) % sizeof(s->sample);
+     }
+-    return sample[pos];
++    return s->sample[pos];
++}
++
++static void shtc_init(Object *obj)
++{
++    Rt1061Shtc *s = RT1061_SHTC(obj);
++
++    s->temperature = 0x6200;
++    s->humidity = 0x8000;
++    object_property_add_uint16_ptr(obj, "temperature-raw", &s->temperature,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint16_ptr(obj, "humidity-raw", &s->humidity,
++                                   OBJ_PROP_FLAG_READWRITE);
+ }
+ 
+ static void shtc_class_init(ObjectClass *klass, const void *data)
+@@ -520,16 +550,56 @@ static void rt1061_power_class_init(ObjectClass *klass, const void *data)
+     sc->recv = rt1061_power_recv;
+ }
+ 
++#define TYPE_RT1061_ALS "rt1061-als"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Als, RT1061_ALS)
++
++struct Rt1061Als {
++    Rt1061Power parent_obj;
++    uint16_t visible;
++    uint8_t sample[8];
++};
++
++static int als_event(I2CSlave *slave, enum i2c_event event)
++{
++    Rt1061Als *s = RT1061_ALS(slave);
++
++    if (event == I2C_START_RECV) {
++        memcpy(s->sample, &s->parent_obj.regs[0x94], sizeof(s->sample));
++        s->sample[0] = s->visible;
++        s->sample[1] = s->visible >> 8;
++    }
++    return rt1061_power_event(slave, event);
++}
++
+ static uint8_t als_recv(I2CSlave *slave)
+ {
+-    Rt1061Power *s = RT1061_POWER(slave);
++    Rt1061Als *s = RT1061_ALS(slave);
++    Rt1061Power *regs = &s->parent_obj;
++    uint8_t reg = regs->reg++;
++
++    if (reg == 0x93) {
++        /* AVALID: the host supplies completed light measurements. */
++        return regs->regs[reg] | 1;
++    }
++    if (reg >= 0x94 && reg <= 0x9b) {
++        return s->sample[reg - 0x94];
++    }
++    return regs->regs[reg];
++}
++
++static void als_init(Object *obj)
++{
++    Rt1061Als *s = RT1061_ALS(obj);
+ 
+-    return s->regs[s->reg++];
++    s->visible = 200;
++    object_property_add_uint16_ptr(obj, "visible-raw", &s->visible,
++                                   OBJ_PROP_FLAG_READWRITE);
+ }
+ 
+ static void als_class_init(ObjectClass *klass, const void *data)
+ {
+     DEVICE_CLASS(klass)->desc = "Nest RT1061 ambient light sensor registers";
++    I2C_SLAVE_CLASS(klass)->event = als_event;
+     I2C_SLAVE_CLASS(klass)->recv = als_recv;
+ }
+ 
+@@ -550,6 +620,7 @@ static const TypeInfo lpi2c_types[] = {
+         .name = TYPE_RT1061_SHTC,
+         .parent = TYPE_I2C_SLAVE,
+         .instance_size = sizeof(Rt1061Shtc),
++        .instance_init = shtc_init,
+         .class_init = shtc_class_init,
+     }, {
+         .name = TYPE_RT1061_POWER,
+@@ -557,8 +628,10 @@ static const TypeInfo lpi2c_types[] = {
+         .instance_size = sizeof(Rt1061Power),
+         .class_init = rt1061_power_class_init,
+     }, {
+-        .name = "rt1061-als",
++        .name = TYPE_RT1061_ALS,
+         .parent = TYPE_RT1061_POWER,
++        .instance_size = sizeof(Rt1061Als),
++        .instance_init = als_init,
+         .class_init = als_class_init,
+     },
+ };

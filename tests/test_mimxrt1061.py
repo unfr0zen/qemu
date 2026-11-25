@@ -223,6 +223,71 @@ class Mimxrt1061PeripheralTests(unittest.TestCase):
                 self.assertEqual(pixels[:9], bytes.fromhex("ff000000ff00000000"))
                 self.assertEqual(pixels[-3:], bytes.fromhex("0000ff"))
 
+    def test_backplate_sensor_inputs(self):
+        def sample_word(value):
+            data = value.to_bytes(2, "big")
+            crc = 0xff
+            for byte in data:
+                crc ^= byte
+                for _ in range(8):
+                    crc = ((crc << 1) ^ (0x31 if crc & 0x80 else 0)) & 255
+            return data + bytes([crc])
+
+        with self.machine("tianma"):
+            base = 0x403f8000  # LPI2C3, SHTC at 0x70
+
+            def set_input(name, value):
+                prop = {"path": "/machine", "property": name}
+                self.monitor("qom-set", **prop, value=value)
+                self.assertEqual(self.monitor("qom-get", **prop), value)
+
+            def start_read(command):
+                self.write(base + 0x10, 1)
+                for word in (0x4e0, command >> 8, command & 255, 0x4e1,
+                             0x105, 0x200):
+                    self.write(base + 0x60, word)
+
+            def finish_read():
+                return bytes(self.read(base + 0x70) for _ in range(6))
+
+            start_read(0x7ca2)
+            self.assertEqual(finish_read(), bytes.fromhex("62000d8000a2"))
+            set_input("backplate-temperature-raw", 0x1234)
+            set_input("backplate-humidity-raw", 0xabcd)
+            expected = sample_word(0x1234) + sample_word(0xabcd)
+            start_read(0x7ca2)
+            # A host change must not tear a six-byte sample already in flight.
+            set_input("backplate-temperature-raw", 0xffff)
+            self.assertEqual(finish_read(), expected)
+            for command in (0x5c24, 0x58e0):
+                start_read(command)
+                self.assertEqual(finish_read(), sample_word(0xabcd) + sample_word(0xffff))
+            set_input("adc2-input0", 2048)
+            self.write(0x400c8044, 2 << 2)
+            self.write(0x400c8000, 0)
+            self.assertEqual(self.read(0x400c8024), 2048)
+
+    def test_backplate_light_samples(self):
+        with self.machine("tianma"):
+            base = 0x403f8000
+            self.write(base + 0x10, 1)
+
+            def start_read(register, size):
+                for word in (0x472, register, 0x473, 0x100 + size - 1, 0x200):
+                    self.write(base + 0x60, word)
+
+            start_read(0x93, 1)
+            self.assertEqual(self.read(base + 0x70) & 1, 1)
+            self.monitor("qom-set", path="/machine",
+                         property="backplate-visible-raw", value=0x1234)
+            start_read(0x94, 8)
+            self.monitor("qom-set", path="/machine",
+                         property="backplate-visible-raw", value=0)
+            self.assertEqual(bytes(self.read(base + 0x70) for _ in range(8)),
+                             bytes.fromhex("3412000000000000"))
+            start_read(0x94, 8)
+            self.assertEqual(bytes(self.read(base + 0x70) for _ in range(8)), bytes(8))
+
     def test_companion_interfaces(self):
         with self.machine("tianma"):
             self.write(0x400c8044, 2 << 2)

@@ -48,6 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fs_channel import FileChannel, LIMIT
 from gdb_session import GdbSession
+from backplate import Rt1061Backplate
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The page's wordmark typeface (Inter, SIL OFL; see fonts/OFL-Inter.txt).
@@ -513,7 +514,9 @@ class Server(ThreadingHTTPServer):
 
 
 def backplate_control(spec, want):
-    """One change to backplate.py --control; the state it reports after."""
+    """One change to a UART backplate service or the local RT1061 adapter."""
+    if isinstance(spec, Rt1061Backplate):
+        return spec.control(want)
     _, host, port = spec.split(":", 2)
     with socket.create_connection((host, int(port)), timeout=5) as s, \
             s.makefile("rwb") as f:
@@ -759,7 +762,9 @@ def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem
                 try:
                     want = json.loads(self.rfile.read(n) or b"{}")
                     # "detached" is the board's detect line, not backplate.py's.
-                    detached = want.pop("detached", None) if isinstance(want, dict) else None
+                    detached = (want.pop("detached", None)
+                                if isinstance(want, dict) and
+                                not isinstance(backplate, Rt1061Backplate) else None)
                     if detached is not None:
                         board.drive("BP-DETACHED", 1 if detached else 0)
                     r = backplate_control(backplate, want)
@@ -1163,10 +1168,13 @@ def main():
 
     filesystem = FileChannel(args.fs, args.fs_mode) if args.fs else None
     debugger = GdbSession(args.gdb or args.fs, filesystem) if args.gdb or args.fs else None
+    backplate = args.backplate
+    if args.face == "rt1061" and qmp and not backplate:
+        backplate = Rt1061Backplate(qmp)
     # Bound before the terminal goes raw: a failed bind must not leave it so.
     server = Server(("127.0.0.1", args.port),
                     make_handler(board, log, screen, qmp, parse_pins(args.pins),
-                                 args.name, args.backplate,
+                                 args.name, backplate,
                                  filesystem, debugger, args.face))
     if log and args.keyboard and os.isatty(0):
         threading.Thread(target=Keyboard(log, qmp, args.parent).run,

@@ -67,5 +67,43 @@ registers at `0x36`, temperature and humidity samples at `0x70`, and
 ambient-light registers at `0x39`. LPI2C4 exposes button and wheel reports
 at `0x08` and signals pending reports on GPIO4 pin 29.
 
-BLE commissioning, touch firmware programming, Soli ranging, and
-analog battery and load-switch behavior require further modeling.
+## Backplate room controls
+
+The RT1061 browser UI exposes the same `/backplate` HTTP endpoint as the
+UART-backed boards. `ui/backplate.py` uses a QMP adapter for this machine:
+zirconium reads I2C temperature/humidity and light sensors and the battery
+ADC, not the older backplate MCU's serial protocol. No separate
+`backplate.py` process is needed.
+
+```sh
+# Read the current inputs and supported fields.
+curl -s -X POST http://127.0.0.1:8075/backplate -d '{}'
+# Set room temperature (degrees C), relative humidity (%) and battery (mV).
+curl -s -X POST http://127.0.0.1:8075/backplate \
+  -H 'Content-Type: application/json' \
+  -d '{"temp":22.5,"rh":45,"battery_mv":3036,"als":200}'
+```
+
+Supported ranges are -45 to 130 degrees C, 0 to 100 percent humidity,
+and 0 to 3299 mV. `als` is the first ambient-light channel's raw count
+(integer 0 to 65535), not lux; other light channels retain their register
+values. The light sensor reports completed measurements at status register
+`0x93` and latches the sample block at `0x94` for each read transaction.
+Readback reflects quantization to the sensor's 16-bit
+samples and the ADC's 12-bit input. Temperature and humidity include
+Sensirion CRC-8 bytes and stay latched throughout each I2C read transaction.
+Values describe physical inputs, survive guest resets within the process,
+and return to defaults when QEMU restarts.
+
+The QOM properties on `/machine` are `backplate-temperature-raw`,
+`backplate-humidity-raw`, `backplate-visible-raw`, and `adc2-input0`.
+An older QEMU binary without
+the sensor properties returns an error rather than accepting a partial
+backplate update.
+
+Wiring, attachment, presence, automatic room/HVAC simulation and
+backplate firmware updates are not implemented for RT1061. Requests for
+those fields return HTTP 400 with an unsupported-field error; the older
+boards retain their UART backplate controls. BLE commissioning, touch
+firmware programming, Soli ranging, and analog battery and load-switch
+behavior also require further modeling.
