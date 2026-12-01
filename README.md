@@ -139,7 +139,7 @@ separate firmware files are required.
 | `--ssh PORT` | guest sshd on `127.0.0.1:PORT` |
 | `--cloud` | internet access (default: DHCP only) |
 | `--mqtt HOST[:PORT]` | guest reaches a broker at `10.0.2.100:1883` |
-| `--opentherm` | generate synthetic boiler events in the diamond3 guest; needs `--ui` and `--ssh PORT` or `--fs rw` |
+| `--opentherm` | generate synthetic boiler events in a diamond3 or onyx guest; needs `--ui --ssh PORT` (diamond3 also supports `--ui --fs rw`) |
 | `--no-provision` | boot the NAND unmodified |
 | `--sleep` | keep the stock 20 s screen timeout |
 | `--host-gpu` | request experimental host GPU rendering (automatic for native diamond3 on Linux/macOS; software fallback) |

@@ -150,6 +150,10 @@ def launch(args):
         try:
             ui = subprocess.Popen(ui_command, stdin=None if keyboard else subprocess.DEVNULL)
             children.append(ui)
+            if args.opentherm:
+                children.append(subprocess.Popen([sys.executable, str(REPO / "scripts/opentherm.py"),
+                                                  "--ui-port", str(http), "--parent", str(os.getpid())],
+                                                 stdin=subprocess.DEVNULL))
             qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL)
             children.append(qemu)
             children.append(subprocess.Popen(backplate + ["--control", f"tcp:127.0.0.1:{bpctl}"],
@@ -188,6 +192,7 @@ def main():
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--nand", required=True)
     parser.add_argument("--snapshot", choices=("on", "off"), default="off")
+    parser.add_argument("--opentherm", action="store_true")
     parser.add_argument("--ui", action="store_true")
     parser.add_argument("--ui-port", type=int, default=8075)
     parser.add_argument("--open-security", action="store_true",

@@ -134,9 +134,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 machine=${machine_option:-diamond3}
-if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || [ "$machine" != diamond3 ] || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
+if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
     { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
-    echo "ERROR: --opentherm needs diamond3, --ui and --ssh PORT or --fs rw" >&2
+    echo "ERROR: --opentherm needs diamond3 or onyx, --ui and --ssh PORT or --fs rw" >&2
     exit 1
 fi
 if [ "$machine" = mimxrt1061 ]; then
@@ -411,6 +411,7 @@ if [ "$machine" = onyx ]; then
         [ -n "$ssh_port" ] && set -- --publish "$ssh_port" "$@"
     fi
     [ "$ui" = 1 ] && set -- --ui "$@"
+    [ "$opentherm" = 1 ] && set -- --opentherm "$@"
     exec python3 "$script_path/boards/onyx/launch.py" \
         --qemu "$QEMU" --nand "$NAND" --snapshot "$NAND_SNAP" \
         --ui-port "$ui_port" "$@"
