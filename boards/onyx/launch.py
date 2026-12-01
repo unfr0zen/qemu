@@ -15,8 +15,11 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 
 
-def pick_port(start):
+def pick_port(start, reserved=()):
     while True:
+        if start in reserved:
+            start += 1
+            continue
         with socket.socket() as listener:
             try:
                 listener.bind(("127.0.0.1", start))
@@ -112,10 +115,10 @@ def launch(args):
     runtime = REPO / ".qemu"
     runtime.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="onyx-ui-", dir=runtime) as directory:
-        http = pick_port(args.ui_port)
-        qmp = pick_port(8101)
-        console = pick_port(qmp + 1)
-        bpctl = pick_port(console + 1)
+        http = pick_port(args.ui_port, (bp, ncp))
+        qmp = pick_port(8101, (bp, ncp, http))
+        console = pick_port(qmp + 1, (bp, ncp, http))
+        bpctl = pick_port(console + 1, (bp, ncp, http))
         command += ["-display", "none", "-monitor", "none",
                     "-qmp", f"tcp:{bind}:{qmp},server=on,wait=off",
                     "-chardev", f"socket,id=con,host={bind},port={console},"
