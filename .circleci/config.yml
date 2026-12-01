@@ -135,6 +135,7 @@ jobs:
             python3 -m pytest tests/test_usb*.py --junitxml=.work/test-results/usb/junit.xml
             python3 -m pytest tests/test_fs*.py --junitxml=.work/test-results/fs/junit.xml
             python3 -m pytest tests/test_gdb*.py --junitxml=.work/test-results/gdb/junit.xml
+            python3 -m pytest tests/test_opentherm.py --junitxml=.work/test-results/opentherm/junit.xml
       - run:
           name: Shell
           command: for f in $(git ls-files '*.sh'); do sh -n "$f" || exit 1; done

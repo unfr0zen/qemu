@@ -13,6 +13,7 @@
 #                                   #   and the console. Prints its URL.
 #                                   #   The terminal stays the console too
 #                                   #   (Ctrl-] or Ctrl-A X quits).
+#   ./run.sh --ui --opentherm     # synthetic boiler events (dedicated guest log)
 #   ./run.sh --ui --nlclient FILE # isolated NAND, install FILE after boot
 #   ./run.sh --no-usb            # disable automatic Linux USB attachment
 #   ./run.sh --usb               # require USB (macOS: export over USB/IP)
@@ -82,6 +83,7 @@ fi
 
 # Options of our own, before anything QEMU should see.
 ui=0
+opentherm=0
 usb=auto
 ui_port="${UI_PORT:-8075}"
 cloud=0
@@ -111,6 +113,7 @@ while [ $# -gt 0 ]; do
         --root0) root=0; shift ;;
         --root1) root=1; shift ;;
         --ui) ui=1; shift ;;
+        --opentherm) opentherm=1; shift ;;
         --usb) usb=1; shift ;;
         --no-usb) usb=0; shift ;;
         --cloud) cloud=1; shift ;;
@@ -131,6 +134,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 machine=${machine_option:-diamond3}
+if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || [ "$machine" != diamond3 ] || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
+    { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
+    echo "ERROR: --opentherm needs diamond3, --ui and --ssh PORT or --fs rw" >&2
+    exit 1
+fi
 if [ "$machine" = mimxrt1061 ]; then
     if [ "$builddir" = build-docker ] || [ "$QEMU_FORCE_DOCKER" = 1 ]; then
         echo "ERROR: the RT1061 launcher needs a native build (./setup.sh)" >&2
@@ -598,6 +606,11 @@ $FS_QEMU_ARGS $SERIAL_ARGS $BOARD_ARGS \
         --backplate "tcp:127.0.0.1:$bpctl_port" \
         $FS_UI_ARGS \
         --parent $$ --cleanup "$ui_dir" < "$ui_stdin" &
+    if [ "$opentherm" = 1 ]; then
+        opentherm_via=ssh
+        [ "$fs_mode" = rw ] && opentherm_via=sidechannel
+        python3 "$script_path/scripts/opentherm.py" --ui-port "$http_port" --via "$opentherm_via" --parent $$ &
+    fi
     # The fake backplate (sensor) MCU on the sensor-MCU serial: answers
     # the front unit and streams bright ALS samples so nlclient lights
     # the display (it keeps the panel asleep until the ALS reports).

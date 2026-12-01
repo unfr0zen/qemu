@@ -139,6 +139,7 @@ separate firmware files are required.
 | `--ssh PORT` | guest sshd on `127.0.0.1:PORT` |
 | `--cloud` | internet access (default: DHCP only) |
 | `--mqtt HOST[:PORT]` | guest reaches a broker at `10.0.2.100:1883` |
+| `--opentherm` | generate synthetic boiler events in the diamond3 guest; needs `--ui` and `--ssh PORT` or `--fs rw` |
 | `--no-provision` | boot the NAND unmodified |
 | `--sleep` | keep the stock 20 s screen timeout |
 | `--host-gpu` | request experimental host GPU rendering (automatic for native diamond3 on Linux/macOS; software fallback) |
@@ -171,6 +172,42 @@ The pre-boot (`scripts/provision.py`) boots the image once with `init=/bin/sh` a
 root's password, keep the display on, save Wi-Fi and finish setup, so the filesystem journals stay consistent.
 
 </details>
+
+## OpenTherm telemetry simulation
+
+The simulator exercises nestlocal's native event-log parser, not the Heat Link radio or the boiler's electrical
+interface. Use an isolated NAND with a nestlocal build supporting `-event-log`; set this argument in its test
+configuration (`/etc/nestlocal/options`) along with the forwarded broker and restart nestlocal:
+
+```text
+-mqtt tcp://10.0.2.100:1883
+-event-log /tmp/unfr0zen-opentherm.nlevent
+```
+
+Run the emulator with the test broker and simulated boiler:
+
+```sh
+./run.sh --ui --ssh 2222 --mqtt HOST:PORT --opentherm
+```
+
+Every 30 seconds it produces native-format diagnostics, capabilities, counters, requested temperatures and a
+maximum supply setting. It cycles through idle, heating, hot water, fault and unsupported-readings scenarios.
+The guest log is a dedicated temporary file, atomically replaced on every sample; no native event log or
+heating settings are changed. The alternate event-log path also replaces the occupancy log input for this
+test run. The stock radio and native thermostat's heating remain unchanged.
+
+For a specific scenario, start without `--opentherm` and run the producer separately, using the UI port shown
+by the launcher:
+
+```sh
+python3 scripts/opentherm.py --ui-port 8075 --scenario heating
+python3 scripts/opentherm.py --ui-port 8075 --scenario fault --count 1
+python3 scripts/opentherm.py --scenario missing --count 1 --output /tmp/opentherm.nlevent
+```
+
+With a writable debugger file channel instead of SSH, pass `--via sidechannel`. Stop the producer to exercise
+stale diagnostics; live measurements become unavailable when their measurement time is 15 minutes old.
+The same generator can produce parser fixtures without running QEMU.
 
 ## Drive it from an agent
 
