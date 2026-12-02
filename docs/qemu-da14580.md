@@ -10,8 +10,44 @@ SOH (`01`) plus a little-endian image length, ACK, image bytes, XOR
 checksum and the host's final ACK. Firmware bytes are consumed, not
 executed. The resulting GTL endpoint sends `GAPM_DEVICE_READY_IND` and
 handles reset, device configuration, address queries, advertising/scan
-start and cancellation. Unsupported operations return GTL errors; Nest's
-custom application task is not implemented.
+start and cancellation. Unsupported operations return GTL errors.
+
+## Paired Nest Temperature Sensors
+
+`./run.sh --diamond3 --temperature-sensors` enables two KR1 thermometers
+on the emulated radio. Hall advertises 20.8 °C and Office advertises
+22.5 °C. The radio sends encrypted reports every three seconds of guest time
+while the thermostat scans for their IDs. By default both peers are absent.
+
+On a guest already running unfr0zen, install
+[the demo pairings](../boards/diamond3/sensors/sensors.json) as
+`/media/data/nestlocal-sensors.json` on a disposable NAND copy and restart
+the guest with the option above. These public keys belong to the emulator.
+To test a custom thermometer alongside both peers, configure unfr0zen with
+`--external-temperature --ble-relay`.
+
+To run the Home Assistant demo on **stock Diamond3 firmware**, start a fresh
+working NAND and forward MQTT to your discovery-enabled broker:
+
+```sh
+demo_dir=$(mktemp -d)
+NAND_STATE="$demo_dir/guest.nand" ./run.sh --diamond3 --temperature-sensors \
+    --ui --no-usb --nand "$NAND_IMAGE" --ssh 23362 --mqtt "$MQTT_HOST_PORT"
+```
+
+Configure an SSH alias for root on 127.0.0.1 port 23362, including
+`HostKeyAlgorithms +ssh-rsa` for stock Dropbear. Once the guest has booted,
+run the helper with that alias and the production ARMv7 nestlocal binary:
+
+```sh
+boards/diamond3/sensors/start.sh "$SSH_ALIAS" ../unfr0zen/build/nestlocal-armv7
+```
+
+Open the thermostat's Sensors menu, or select Hall or Office under
+**QEMU Sensor Demo → Temperature sensor** in Home Assistant. To supply a
+custom reading, publish Celsius to
+`nestlocal/QEMUSENSORDEMO/set/external_temperature`. Use one demo per
+broker because the MQTT device ID is fixed.
 
 ## BlueZ test personality
 
@@ -28,12 +64,13 @@ btattach -B /dev/ttyble0 -P h4 -S 57600 -N &
 bluetoothctl power on
 ```
 
-The QOM object `/chardevs/diamond3-ble` has two writable Boolean properties:
+The QOM object `/chardevs/diamond3-ble` has these writable Boolean properties:
 
 | Property | Effect |
 |---|---|
 | `hci-test-firmware` | Select the HCI test personality and reset protocol state |
-| `peer-present` | Advertise an optional virtual peripheral while scanning |
+| `peer-present` | Advertise an optional virtual HCI peripheral while scanning |
+| `temperature-sensors` | Enable the Nest GTL sensor commands and the two KR1 peers |
 
 Change properties with QMP `qom-set`; stop `btattach` before switching
 personalities. A full machine reset preserves personality selection.

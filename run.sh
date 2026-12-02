@@ -43,6 +43,7 @@
 #   ./run.sh --root1             # boot root1 first from now on (the other
 #                                   #   system-update slot; --root0 back), as
 #                                   #   a system update switches it
+#   ./run.sh --temperature-sensors # two paired KR1 test peers on Diamond3 BLE
 #   ./run.sh --diamond3 [--ui]   # diamond3 (the default machine)
 #   ./run.sh --j49 [--ui]        # j49 from its own image
 #   ./run.sh --diamond [--ui]    # diamond from its own raw NAND
@@ -91,6 +92,7 @@ provision=1
 sleep=0
 hostname=""
 stock_image=""
+temperature_sensors=0
 mqtt=""
 nic_extra=""
 ssh_port=""
@@ -123,6 +125,7 @@ while [ $# -gt 0 ]; do
         --stock-image) stock_image="$2"; shift 2 ;;
         --nand) nand_arg="$2"; shift 2 ;;
         --ui-port) ui_port="$2"; shift 2 ;;
+        --temperature-sensors) temperature_sensors=1; shift ;;
         --mqtt) mqtt="$2"; shift 2 ;;
         --nic-extra) nic_extra="$nic_extra,$2"; shift 2 ;;
         --ssh) ssh_port="$2"; shift 2 ;;
@@ -134,6 +137,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 machine=${machine_option:-diamond3}
+if [ "$temperature_sensors" = 1 ] && [ "$machine" != diamond3 ]; then
+    echo "ERROR: --temperature-sensors requires diamond3" >&2
+    exit 1
+fi
 if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
     { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
     echo "ERROR: --opentherm needs diamond3 or onyx, --ui and --ssh PORT or --fs rw" >&2
@@ -260,6 +267,9 @@ pick_port() {
 # state; once the state exists, a plain run boots that alone.
 NAND_PRISTINE="$repo_root/.qemu/nand.bin"
 MACHINE_ARGS="-M diamond3 -m 512M"
+if [ "$temperature_sensors" = 1 ]; then
+    MACHINE_ARGS="-M diamond3,temperature-sensors=on -m 512M"
+fi
 NAND_STATE_DEFAULT="$repo_root/.qemu/nand-state.bin"
 if [ "$machine" = j49 ]; then
     # The j49 boots its raw NAND (data + OOB pages), as nand.raw. No

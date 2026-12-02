@@ -1,0 +1,278 @@
+From 0408fbd15eb35edbed650d38e9e0a74dd1abc56b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:55:04 -0500
+Subject: [PATCH] hw/char: model paired Nest temperature sensors on the DA14580
+
+---
+ chardev/char-da14580.c | 138 ++++++++++++++++++++++++++++++++++++++++-
+ hw/arm/flintstone.c    |  18 ++++++
+ 2 files changed, 153 insertions(+), 3 deletions(-)
+
+diff --git a/chardev/char-da14580.c b/chardev/char-da14580.c
+index 9a66011..522bb98 100644
+--- a/chardev/char-da14580.c
++++ b/chardev/char-da14580.c
+@@ -7,6 +7,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "chardev/char.h"
++#include "crypto/aes.h"
+ #include "chardev/char-da14580.h"
+ #include "hw/core/irq.h"
+ #include "qapi/error.h"
+@@ -35,9 +36,12 @@ struct DA14580State {
+     uint8_t checksum;
+     bool reset, hci, scanning, advertising, peer_present, connected;
+     bool active_scan;
++    bool temperature_sensors, nest_central;
++    uint8_t nest_filter;
++    uint32_t nest_sequence;
+     uint8_t scan_operation, adv_operation;
+     uint16_t gtl_host;
+-    int64_t next_report;
++    int64_t next_report, rom_ready_ms;
+ };
+ 
+ static const uint8_t da_address[6] = { 0x80, 0x45, 0x01, 0, 0, 2 };
+@@ -108,6 +112,100 @@ static void da_gtl_complete(DA14580State *s, uint8_t operation, uint8_t status)
+     da_gtl(s, 0x0d00, s->gtl_host, 0x000d, data, sizeof(data));
+ }
+ 
++/* Nest's application uses a single GTL message with a 16-bit opcode. */
++static void da_nest_command(DA14580State *s, const uint8_t *p, unsigned len)
++{
++    uint8_t reply[4] = { 0 };
++    unsigned size = 3;
++
++    if (len < 2) {
++        return;
++    }
++    switch (lduw_le_p(p)) {
++    case 1: /* configure central */
++    case 2: /* configure peripheral */
++        s->nest_central = p[0] == 1;
++        reply[0] = 4;
++        reply[2] = !s->nest_central;
++        reply[3] = 1;
++        size = 4;
++        break;
++    case 9: /* activate */
++    case 10: /* deactivate */
++        s->scanning = p[0] == 9 && s->nest_central;
++        reply[0] = p[0] + 2;
++        reply[2] = 1;
++        break;
++    case 0x30: /* crystal trim */
++        reply[0] = 0x31;
++        break;
++    case 0x3c: /* sensor filter: count, then little-endian short IDs */
++        if (len >= 3 && len >= 3 + 2 * p[2]) {
++            s->nest_filter = 0;
++            for (unsigned i = 0; i < p[2]; i++) {
++                unsigned id = lduw_le_p(p + 3 + 2 * i);
++                if (id == 1 || id == 2) {
++                    s->nest_filter |= 1 << (id - 1);
++                }
++            }
++        }
++        return;
++    case 0x3d: /* scan parameters */
++        return;
++    default:
++        reply[0] = 0x29;
++        reply[2] = p[0];
++        break;
++    }
++    da_gtl(s, 0xc801, 0x3f, 0x32, reply, size);
++}
++
++/*
++ * KR1 service data: one five-byte reading, AES-CCM with an eight-byte tag
++ * and the sensor ID and 24-bit transmission counter in the nonce.
++ */
++static void da_nest_report(DA14580State *s, unsigned id, int tenths)
++{
++    uint64_t serial = UINT64_C(0x18b4300000000000) | id;
++    uint8_t packet[43] = { 0x11, 0, 3, 0 };
++    uint8_t *ad = packet + 11;
++    uint8_t reading[5] = { 0, 0, 0, 0, 100 };
++    uint8_t block[16] = { 0x19, 3 }; /* CCM B0: M=8, L=2 */
++    uint8_t mac[16], stream[16], key[16];
++    AES_KEY aes;
++
++    memset(key, id, sizeof(key)); /* public fixture keys */
++    AES_set_encrypt_key(key, 128, &aes);
++    stq_be_p(block + 2, serial);
++    st24_be_p(block + 11, s->nest_sequence);
++    block[15] = sizeof(reading);
++    stw_le_p(reading, tenths & 0xfff);
++    AES_encrypt(block, mac, &aes);
++    for (unsigned i = 0; i < sizeof(reading); i++) {
++        mac[i] ^= reading[i];
++    }
++    AES_encrypt(mac, mac, &aes);
++
++    stq_le_p(packet + 4, serial);
++    packet[10] = 24;
++    memcpy(ad, "\x17\x16\xaf\xfe\x13\x03", 6);
++    stw_le_p(ad + 6, id);
++    st24_le_p(ad + 8, s->nest_sequence);
++    block[0] = 1; /* CCM counter with the same nonce */
++    block[15] = 1;
++    AES_encrypt(block, stream, &aes);
++    for (unsigned i = 0; i < sizeof(reading); i++) {
++        ad[11 + i] = reading[i] ^ stream[i];
++    }
++    block[15] = 0;
++    AES_encrypt(block, stream, &aes);
++    for (unsigned i = 0; i < 8; i++) {
++        ad[16 + i] = mac[i] ^ stream[i];
++    }
++    packet[42] = (uint8_t)-50;
++    da_gtl(s, 0xc801, 0x3f, 0x32, packet, sizeof(packet));
++}
++
+ static void da_gtl_command(DA14580State *s)
+ {
+     uint16_t id = lduw_le_p(s->rx + 1);
+@@ -116,6 +214,11 @@ static void da_gtl_command(DA14580State *s)
+     uint8_t operation = len ? s->rx[9] : 0;
+ 
+     s->gtl_host = lduw_le_p(s->rx + 5);
++    if (s->temperature_sensors && id == 0xc801 && dst == 0x32 &&
++        s->gtl_host == 0x3f) {
++        da_nest_command(s, s->rx + 9, len);
++        return;
++    }
+     if (dst != 0x000d) {
+         /* Unknown tasks must not be reported as successfully executed. */
+         da_gtl(s, 0x0d1d, s->gtl_host, 0x000d, s->rx + 1, 4);
+@@ -564,7 +667,7 @@ static int da_write(Chardev *chr, const uint8_t *buf, int len)
+             break;
+         case DA_ACK:
+             s->boot_state = byte == 6 ? DA_RUNNING : DA_SOH;
+-            if (byte == 6 && !s->hci) {
++            if (byte == 6 && !s->hci && !s->temperature_sensors) {
+                 da_gtl(s, 0x0d01, 0x0010, 0x000d, NULL, 0);
+             } else if (byte != 6) {
+                 da_schedule(s, 1);
+@@ -588,7 +691,7 @@ static void da_tick(void *opaque)
+     if (s->reset) {
+         return;
+     }
+-    if (s->boot_state == DA_SOH && !s->tx_used) {
++    if (s->boot_state == DA_SOH && !s->tx_used && now >= s->rom_ready_ms) {
+         s->tx[s->tx_used++] = 2; /* UART boot STX */
+     }
+     if (s->hci && s->scanning && s->peer_present && now >= s->next_report) {
+@@ -610,6 +713,18 @@ static void da_tick(void *opaque)
+             da_event(s, 0x3e, report, 17 + size);
+         }
+     }
++    if (s->temperature_sensors && !s->hci && s->nest_central &&
++        s->scanning && s->nest_filter && now >= s->next_report &&
++        s->nest_sequence < 0xffffff) {
++        s->next_report = now + 3000;
++        s->nest_sequence++;
++        if (s->nest_filter & 1) {
++            da_nest_report(s, 1, 208);
++        }
++        if (s->nest_filter & 2) {
++            da_nest_report(s, 2, 225);
++        }
++    }
+     n = MIN(s->tx_used, qemu_chr_be_can_write(chr));
+     if (n > 0) {
+         /* Remove before dispatch: the frontend can recursively accept input. */
+@@ -633,6 +748,11 @@ void da14580_reset_gpio(void *opaque, int line, int level)
+     }
+     s->reset = !!level;
+     s->rx_used = s->tx_used = 0;
++    s->nest_central = false;
++    s->nest_filter = 0;
++    /* The Nest loader holds TX low for 250 ms on release from reset. */
++    s->rom_ready_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
++                      (s->temperature_sensors ? 300 : 0);
+     s->scanning = s->advertising = s->connected = false;
+     s->boot_state = s->hci ? DA_RUNNING : DA_SOH;
+     if (s->reset) {
+@@ -680,12 +800,24 @@ static bool da_get_peer(Object *obj, Error **errp)
+     return DA14580(obj)->peer_present;
+ }
+ 
++static bool da_get_sensors(Object *obj, Error **errp)
++{
++    return DA14580(obj)->temperature_sensors;
++}
++
++static void da_set_sensors(Object *obj, bool value, Error **errp)
++{
++    DA14580(obj)->temperature_sensors = value;
++}
++
+ static void da_init(Object *obj)
+ {
+     DA14580State *s = DA14580(obj);
+ 
+     s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, da_tick, s);
+     object_property_add_bool(obj, "hci-test-firmware", da_get_hci, da_set_hci);
++    object_property_add_bool(obj, "temperature-sensors", da_get_sensors,
++                             da_set_sensors);
+     object_property_add_bool(obj, "peer-present", da_get_peer, da_set_peer);
+     qemu_register_reset(da_system_reset, s);
+     da_schedule(s, 1);
+diff --git a/hw/arm/flintstone.c b/hw/arm/flintstone.c
+index 26e5751..0ea45e6 100644
+--- a/hw/arm/flintstone.c
++++ b/hw/arm/flintstone.c
+@@ -59,8 +59,19 @@ struct FlintstoneMachineState {
+     char *usb0_hostchar;
+     char *boot_rom;
+     bool ble_hci_test;
++    bool temperature_sensors;
+ };
+ 
++static bool flintstone_get_sensors(Object *obj, Error **errp)
++{
++    return FLINTSTONE_MACHINE(obj)->temperature_sensors;
++}
++
++static void flintstone_set_sensors(Object *obj, bool value, Error **errp)
++{
++    FLINTSTONE_MACHINE(obj)->temperature_sensors = value;
++}
++
+ static bool flintstone_get_ble_hci_test(Object *obj, Error **errp)
+ {
+     return FLINTSTONE_MACHINE(obj)->ble_hci_test;
+@@ -422,6 +433,7 @@ static void flintstone_init(MachineState *machine)
+     DeviceState *gpio6, *gpio7, *adc1, *adc2;
+     BlockBackend *nand;
+     Chardev *ble = NULL;
++    FlintstoneMachineState *fms = FLINTSTONE_MACHINE(machine);
+ 
+     if (machine->ram_size != FLINTSTONE_RAM_SIZE) {
+         error_report("flintstone: this board has %lu MiB of DDR3",
+@@ -436,6 +448,9 @@ static void flintstone_init(MachineState *machine)
+         object_property_set_bool(OBJECT(ble), "hci-test-firmware",
+                                  FLINTSTONE_MACHINE(machine)->ble_hci_test,
+                                  &error_fatal);
++        object_property_set_bool(OBJECT(ble), "temperature-sensors",
++                                 fms->temperature_sensors,
++                                 &error_fatal);
+         qdev_prop_set_chr(DEVICE(&FSL_IMX6SX(soc)->uart[4]), "chardev", ble);
+     }
+     if (FLINTSTONE_MACHINE(machine)->usb0_hostchar) {
+@@ -577,6 +592,9 @@ static void flintstone_machine_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_str(oc, "boot-rom",
+                                   flintstone_get_boot_rom,
+                                   flintstone_set_boot_rom);
++    object_class_property_add_bool(oc, "temperature-sensors",
++                                   flintstone_get_sensors,
++                                   flintstone_set_sensors);
+     object_class_property_add_bool(oc, "ble-hci-test",
+                                    flintstone_get_ble_hci_test,
+                                    flintstone_set_ble_hci_test);
+-- 
+2.54.0 (Apple Git-157)
+

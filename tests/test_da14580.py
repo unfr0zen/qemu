@@ -95,7 +95,7 @@ class DA14580Tests(unittest.TestCase):
                 self.pending.append(self.read(UART) & 255)
         self.fail(f"UART timeout: {self.pending.hex()} (wanted {count})")
 
-    def download(self):
+    def download(self, gapm=True):
         self.assertEqual(self.receive(1), b"\x02")
         image = bytes(range(256)) * 8 + b"\x42"
         self.send(b"\x01" + struct.pack("<H", len(image)))
@@ -103,7 +103,8 @@ class DA14580Tests(unittest.TestCase):
         self.send(image)
         self.assertEqual(self.receive(1), b"\x42")
         self.send(b"\x06")
-        self.assertEqual(self.receive(9), bytes.fromhex("05010d10000d000000"))
+        if gapm:
+            self.assertEqual(self.receive(9), bytes.fromhex("05010d10000d000000"))
 
     def test_download_gtl_and_reset(self):
         self.download()
@@ -131,6 +132,50 @@ class DA14580Tests(unittest.TestCase):
         self.assertEqual(self.receive(1), b"\x55")
         self.send(b"\x15")
         self.assertEqual(self.receive(1), b"\x02")
+
+    def test_kr1_sensors_follow_the_native_scan_filter(self):
+        roster = Path(__file__).resolve().parents[1] / "boards/diamond3/sensors/sensors.json"
+        sensors = json.loads(roster.read_text())["sensors"]
+        self.assertEqual([(s["id"], s["key"]) for s in sensors],
+                         [(f"{0x18b4300000000000 + i:016X}", f"{i:02x}" * 16)
+                          for i in (1, 2)])
+        self.prop("temperature-sensors", True)
+        self.download(gapm=False)
+
+        def command(op, body=b""):
+            self.send(struct.pack("<BHHHHH", 5, 0xc801, 0x32, 0x3f,
+                                  2 + len(body), op) + body)
+
+        def reply(op, body):
+            frame = struct.pack("<BHHHHH", 5, 0xc801, 0x3f, 0x32,
+                                2 + len(body), op) + body
+            self.assertEqual(self.receive(len(frame)), frame)
+
+        def report(sensor_id, seq, ciphertext):
+            # Independent AES-CCM vectors include the temperature and tag.
+            address = (0x300000000000 + sensor_id).to_bytes(6, "little")
+            data = (bytes.fromhex("1716affe1303") +
+                    struct.pack("<H", sensor_id) + seq.to_bytes(3, "little") +
+                    bytes.fromhex(ciphertext))
+            reply(0x11, bytes([3, 0]) + address + bytes([24]) +
+                  data.ljust(31, bytes(1)) + bytes([206]))
+
+        command(0x30, b"\x86\x04")
+        reply(0x31, b"\x00")
+        command(1)
+        reply(4, b"\x00\x01")
+        command(0x3c, b"\x02\x01\x00\x02\x00")
+        command(9)
+        reply(11, b"\x01")
+        report(1, 1, "1f35c8b32961c3f6c0bd9a329d")
+        report(2, 1, "768179c94296accf74e9852c5d")
+        command(0x3c, b"\x01\x02\x00")
+        self.command("clock_step 3000000000")
+        report(2, 2, "10fb2acc02d489683965d4cbd7")
+        command(10)
+        reply(12, b"\x01")
+        self.command("clock_step 3000000000")
+        self.assertFalse(self.read(UART + 0x98) & 1)
 
     def hci(self, opcode, payload=b""):
         self.send(b"\x01" + struct.pack("<HB", opcode, len(payload)) + payload)
