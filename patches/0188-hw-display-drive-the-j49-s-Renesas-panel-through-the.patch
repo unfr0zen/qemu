@@ -1,0 +1,638 @@
+From e519ee8027713d6261b86acab0875257d6d66db8 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:44:01 -0500
+Subject: [PATCH 188/188] hw/display: drive the j49's Renesas panel through the
+ RFBI
+
+The Renesas R61529A1 the kernel picks when LCD_ID reads low is a DBI
+panel with its own frame memory, fed by the RFBI in stall mode. Model
+the controller, the RFBI commands, reads and frame transfers, and show
+its frame memory; rotated layers now scan out from the right addresses.
+---
+ MAINTAINERS                    |   6 +
+ hw/arm/j49.c                   |  13 +++
+ hw/display/meson.build         |   1 +
+ hw/display/omap3_dss.c         | 198 +++++++++++++++++++++++++++------
+ hw/display/r61529a1.c          | 192 ++++++++++++++++++++++++++++++++
+ include/hw/display/omap3_dss.h |   4 +
+ include/hw/display/r61529a1.h  |  44 ++++++++
+ 7 files changed, 426 insertions(+), 32 deletions(-)
+ create mode 100644 hw/display/r61529a1.c
+ create mode 100644 include/hw/display/r61529a1.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 0cadecd..e3aa230 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -901,6 +901,12 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/arm/onyx.c
+ 
++Nest Learning Thermostat (2nd gen) / AM3703
++L: qemu-arm@nongnu.org
++S: Orphan
++F: hw/display/r61529a1.c
++F: include/hw/display/r61529a1.h
++
+ Nest Learning Thermostat (4th gen) / i.MX RT1061
+ L: qemu-arm@nongnu.org
+ S: Orphan
+diff --git a/hw/arm/j49.c b/hw/arm/j49.c
+index eeea15e..32a4f6e 100644
+--- a/hw/arm/j49.c
++++ b/hw/arm/j49.c
+@@ -31,6 +31,7 @@
+ #include "hw/core/cpu.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/split-irq.h"
++#include "hw/display/r61529a1.h"
+ #include "hw/misc/em35x_ncp.h"
+ #include "hw/misc/tps65921.h"
+ #include "hw/net/wl1271.h"
+@@ -332,6 +333,18 @@ static void nest_omap_init(MachineState *machine, bool diamond, bool lcd_id)
+     /* LCD_ID, a strap: its level holds through every reset. */
+     qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio[J49_GPIO_LCD_ID_BANK]),
+                                   J49_GPIO_LCD_ID_LINE), lcd_id);
++    /*
++     * The Renesas panel: an R61529A1 controller on the RFBI. The Tianma's
++     * s6d05a1 takes its pixels from the DPI scanout, which needs no model.
++     */
++    if (!lcd_id) {
++        DeviceState *panel = qdev_new(TYPE_R61529A1);
++
++        object_property_add_child(OBJECT(machine), "panel", OBJECT(panel));
++        qdev_realize_and_unref(panel, NULL, &error_fatal);
++        object_property_set_link(OBJECT(&soc->dss), "dbi-panel",
++                                 OBJECT(panel), &error_fatal);
++    }
+     wheel = g_new0(struct J49Wheel, 1);
+     wheel->ring = OBJECT(ring);
+     wheel->direction = diamond ? 1 : -1;
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 4754341..a5788c2 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -154,3 +154,4 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ modules += { 'hw-display': hw_display_modules }
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3_dss.c'))
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('lm3530.c'))
++system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('r61529a1.c'))
+diff --git a/hw/display/omap3_dss.c b/hw/display/omap3_dss.c
+index 2b7cbca..88bca70 100644
+--- a/hw/display/omap3_dss.c
++++ b/hw/display/omap3_dss.c
+@@ -7,9 +7,17 @@
+  * the output off completes with FRAMEDONE. The graphics layer is scanned out
+  * from GFX_BA0 (GFX_SIZE, GFX_PIXEL_INC and GFX_ROW_INC as the hardware
+  * walks memory) onto the QEMU console, in RGB16, the unpacked and packed
+- * RGB24 and the 32-bit formats; the video pipelines, RFBI and VENC are
+- * register files. DSI is there for its probe: resets complete, its PLL
+- * locks and its power states follow their commands.
++ * RGB24 and the 32-bit formats; the video pipelines and VENC are register
++ * files. DSI is there for its probe: resets complete, its PLL locks and its
++ * power states follow their commands.
++ *
++ * With a DBI panel on the RFBI ("dbi-panel"), RFBI_CMD and RFBI_PARAM go to
++ * the panel and a write to RFBI_READ latches its next byte. In stall mode
++ * (DISPC_CONTROL.STALLMODE) the LCD output sends one frame at a time: once
++ * both LCDENABLE and RFBI_CONTROL.ENABLE are set, a frame later the graphics
++ * layer at the LCD size goes into the panel's frame memory, LCDENABLE clears
++ * and FRAMEDONE rises. The console then shows the panel's frame memory,
++ * turned 180 degrees as the panel is mounted.
+  *
+  * Copyright (c) 2026
+  *
+@@ -48,6 +56,14 @@
+ #define CONTROL_DIGITALENABLE   (1 << 1)
+ #define CONTROL_GOLCD           (1 << 5)
+ #define CONTROL_GODIGITAL       (1 << 6)
++#define CONTROL_STALLMODE       (1 << 11)
++
++#define RFBI_SYSSTATUS          0x014
++#define RFBI_CONTROL            0x040
++#define RFBI_CMD                0x04c
++#define RFBI_PARAM              0x050
++#define RFBI_READ               0x058
++#define RFBI_CONTROL_ENABLE     (1 << 0)
+ 
+ #define IRQ_FRAMEDONE           (1 << 0)
+ #define IRQ_VSYNC               (1 << 1)
+@@ -135,52 +151,143 @@ static int dss_bytes_per_pixel(int format)
+     }
+ }
+ 
+-static void dss_update_display(void *opaque)
++/* The LCD output's size. */
++static void dss_lcd_size(Omap3DssState *s, int *width, int *height)
+ {
+-    Omap3DssState *s = opaque;
+-    uint32_t attr = s->dispc[DISPC_GFX_ATTRIBUTES / 4];
+     uint32_t size = s->dispc[DISPC_SIZE_LCD / 4];
++
++    *width = (size & 0x7ff) + 1;
++    *height = ((size >> 16) & 0x7ff) + 1;
++}
++
++/*
++ * One frame of the LCD output, width by height, into dst (stride bytes a
++ * row) as x8r8g8b8: the graphics layer, black where it does not reach.
++ */
++static void dss_render(Omap3DssState *s, uint32_t *dst, size_t stride,
++                       int width, int height)
++{
++    uint32_t attr = s->dispc[DISPC_GFX_ATTRIBUTES / 4];
+     uint32_t gsize = s->dispc[DISPC_GFX_SIZE / 4];
+-    int width = (size & 0x7ff) + 1, height = ((size >> 16) & 0x7ff) + 1;
+     int gw = (gsize & 0x7ff) + 1, gh = ((gsize >> 16) & 0x7ff) + 1;
+     int format = GFX_FORMAT(attr), bpp = dss_bytes_per_pixel(format);
+     int32_t pixel_inc = s->dispc[DISPC_GFX_PIXEL_INC / 4];
+     int32_t row_inc = s->dispc[DISPC_GFX_ROW_INC / 4];
+     hwaddr addr = s->dispc[DISPC_GFX_BA0 / 4];
++    /*
++     * PIXEL_INC/ROW_INC: 1 means contiguous; signed 16-bit / 32-bit. A
++     * rotated layer walks memory backwards: each row is read from its
++     * lowest address, which its first pixel is "first" bytes above.
++     */
++    int64_t step = bpp + (int16_t)pixel_inc - 1;
++    int64_t last = (int64_t)(gw - 1) * step;
++    int64_t first = last < 0 ? -last : 0;
++    size_t span = (last < 0 ? -last : last) + bpp;
+     g_autofree uint8_t *line = NULL;
++
++    memset(dst, 0, stride * height);
++    if (!(attr & GFX_ENABLE) || !bpp || !addr || span > MAX_DIM * 4 * 4) {
++        return;
++    }
++    line = g_malloc(span);
++    for (int y = 0; y < MIN(gh, height); y++) {
++        uint32_t *row = (uint32_t *)((uint8_t *)dst + y * stride);
++
++        address_space_read(&address_space_memory, addr - first,
++                           MEMTXATTRS_UNSPECIFIED, line, span);
++        for (int x = 0; x < MIN(gw, width); x++) {
++            row[x] = dss_pixel(line + first + x * step, format);
++        }
++        addr += last + bpp + (int32_t)row_inc - 1;
++    }
++}
++
++/* Whether the LCD output goes through the RFBI to the DBI panel. */
++static bool dss_rfbi_mode(Omap3DssState *s)
++{
++    return s->panel && (s->dispc[DISPC_CONTROL / 4] & CONTROL_STALLMODE);
++}
++
++/* The DBI panel's frame memory, turned 180 degrees as it is mounted. */
++static void dss_show_panel(Omap3DssState *s)
++{
++    int width, height;
++    DisplaySurface *surface;
++
++    dss_lcd_size(s, &width, &height);
++    width = MIN(width, R61529A1_COLUMNS);
++    height = MIN(height, R61529A1_PAGES);
++    qemu_console_resize(s->con, width, height);
++    surface = qemu_console_surface(s->con);
++    for (int y = 0; y < height; y++) {
++        uint32_t *row = (uint32_t *)((uint8_t *)surface_data(surface) +
++                                     y * surface_stride(surface));
++        const uint32_t *src = &s->panel->memory[(height - 1 - y) *
++                                                R61529A1_COLUMNS];
++
++        for (int x = 0; x < width; x++) {
++            row[x] = s->panel->display_on ? src[width - 1 - x] : 0;
++        }
++    }
++    dpy_gfx_update(s->con, 0, 0, width, height);
++}
++
++static void dss_update_display(void *opaque)
++{
++    Omap3DssState *s = opaque;
+     DisplaySurface *surface;
+-    uint32_t *dst;
++    int width, height;
+ 
++    if (dss_rfbi_mode(s)) {
++        dss_show_panel(s);
++        return;
++    }
++    dss_lcd_size(s, &width, &height);
+     if (!(s->dispc[DISPC_CONTROL / 4] & CONTROL_LCDENABLE) ||
+         width > MAX_DIM || height > MAX_DIM) {
+         return;
+     }
+     qemu_console_resize(s->con, width, height);
+     surface = qemu_console_surface(s->con);
+-    dst = surface_data(surface);
+-    memset(dst, 0, (size_t)surface_stride(surface) * height);
+-
+-    if ((attr & GFX_ENABLE) && bpp && addr) {
+-        /* PIXEL_INC/ROW_INC: 1 means contiguous; signed 16-bit / 32-bit */
+-        int step = bpp + (int16_t)pixel_inc - 1;
+-        size_t span = (size_t)(gw - 1) * step + bpp;
+-
+-        line = g_malloc(span);
+-        for (int y = 0; y < MIN(gh, height); y++) {
+-            uint32_t *row = (uint32_t *)((uint8_t *)dst +
+-                                         y * surface_stride(surface));
+-
+-            address_space_read(&address_space_memory, addr,
+-                               MEMTXATTRS_UNSPECIFIED, line, span);
+-            for (int x = 0; x < MIN(gw, width); x++) {
+-                row[x] = dss_pixel(line + x * step, format);
+-            }
+-            addr += span + row_inc - 1;
+-        }
+-    }
++    dss_render(s, surface_data(surface), surface_stride(surface),
++               width, height);
+     dpy_gfx_update(s->con, 0, 0, width, height);
+ }
+ 
++/* A stall-mode frame: the LCD output into the panel's frame memory. */
++static void dss_rfbi_frame(void *opaque)
++{
++    Omap3DssState *s = opaque;
++    uint32_t *control = &s->dispc[DISPC_CONTROL / 4];
++    g_autofree uint32_t *frame = NULL;
++    int width, height;
++
++    if (!dss_rfbi_mode(s) || !(*control & CONTROL_LCDENABLE) ||
++        !(s->rfbi[RFBI_CONTROL / 4] & RFBI_CONTROL_ENABLE)) {
++        return;
++    }
++    dss_lcd_size(s, &width, &height);
++    frame = g_new(uint32_t, width * height);
++    dss_render(s, frame, width * sizeof(uint32_t), width, height);
++    for (int i = 0; i < width * height; i++) {
++        r61529a1_write_pixel(s->panel, frame[i]);
++    }
++    *control &= ~(CONTROL_LCDENABLE | CONTROL_GOLCD);
++    dss_raise(s, IRQ_FRAMEDONE);
++}
++
++/* Starts a stall-mode frame once the LCD output and the RFBI are on. */
++static void dss_rfbi_kick(Omap3DssState *s)
++{
++    if (dss_rfbi_mode(s) &&
++        (s->dispc[DISPC_CONTROL / 4] & CONTROL_LCDENABLE) &&
++        (s->rfbi[RFBI_CONTROL / 4] & RFBI_CONTROL_ENABLE) &&
++        !timer_pending(s->rfbi_frame)) {
++        timer_mod(s->rfbi_frame,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
++    }
++}
++
+ static void dss_invalidate(void *opaque)
+ {
+ }
+@@ -219,7 +326,7 @@ static uint64_t dss_read(void *opaque, hwaddr addr, unsigned size)
+         }
+         return s->dispc[reg / 4];
+     case 2:                     /* RFBI */
+-        return reg == 0x014 ? 1 : s->rfbi[reg / 4];
++        return reg == RFBI_SYSSTATUS ? 1 : s->rfbi[reg / 4];
+     default:                    /* VENC */
+         return s->venc[reg / 4];
+     }
+@@ -230,6 +337,7 @@ static void dss_reset(DeviceState *dev)
+     Omap3DssState *s = OMAP3_DSS(dev);
+ 
+     timer_del(s->vsync);
++    timer_del(s->rfbi_frame);
+     memset(s->dss, 0, sizeof(s->dss));
+     memset(s->dispc, 0, sizeof(s->dispc));
+     memset(s->rfbi, 0, sizeof(s->rfbi));
+@@ -281,6 +389,10 @@ static void dss_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+         case DISPC_CONTROL:
+             old = s->dispc[reg / 4];
+             s->dispc[reg / 4] = val;
++            if (dss_rfbi_mode(s)) {
++                dss_rfbi_kick(s);
++                return;
++            }
+             if ((val & (CONTROL_LCDENABLE | CONTROL_DIGITALENABLE)) &&
+                 !timer_pending(s->vsync)) {
+                 timer_mod(s->vsync,
+@@ -294,7 +406,23 @@ static void dss_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+         s->dispc[reg / 4] = val;
+         return;
+     case 2:
++        if (s->panel) {
++            switch (reg) {
++            case RFBI_CMD:
++                r61529a1_command(s->panel, val);
++                break;
++            case RFBI_PARAM:
++                r61529a1_param(s->panel, val);
++                break;
++            case RFBI_READ:
++                val = r61529a1_read(s->panel);
++                break;
++            }
++        }
+         s->rfbi[reg / 4] = val;
++        if (reg == RFBI_CONTROL) {
++            dss_rfbi_kick(s);
++        }
+         return;
+     default:
+         s->venc[reg / 4] = val;
+@@ -371,14 +499,20 @@ static void dss_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->dsi_iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, dss_vsync, s);
++    s->rfbi_frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, dss_rfbi_frame, s);
++    object_property_add_link(obj, "dbi-panel", TYPE_R61529A1,
++                             (Object **)&s->panel,
++                             object_property_allow_set_link,
++                             OBJ_PROP_LINK_STRONG);
+ }
+ 
+ static const VMStateDescription dss_vmstate = {
+     .name = TYPE_OMAP3_DSS,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_TIMER_PTR(vsync, Omap3DssState),
++        VMSTATE_TIMER_PTR(rfbi_frame, Omap3DssState),
+         VMSTATE_UINT32_ARRAY(dss, Omap3DssState, OMAP3_DSS_BLOCK / 4),
+         VMSTATE_UINT32_ARRAY(dispc, Omap3DssState, OMAP3_DSS_BLOCK / 4),
+         VMSTATE_UINT32_ARRAY(rfbi, Omap3DssState, OMAP3_DSS_BLOCK / 4),
+diff --git a/hw/display/r61529a1.c b/hw/display/r61529a1.c
+new file mode 100644
+index 0000000..e1f302d
+--- /dev/null
++++ b/hw/display/r61529a1.c
+@@ -0,0 +1,192 @@
++/*
++ * Renesas R61529A1 display controller on a MIPI DBI type B bus
++ *
++ * The panel of the Display-2.11 and later gen 2 boards that read LCD_ID
++ * low, behind the OMAP3's RFBI. The host writes commands and their
++ * parameters, reads the device code back, and streams pixels into the
++ * controller's frame memory after Write Memory Start (2Ch) or Write
++ * Memory Continue (3Ch), through the window Set Column Address (2Ah) and
++ * Set Page Address (2Bh) last set. The frame memory is what the panel
++ * shows; the display subsystem draws it. The manufacturer commands
++ * (power, gamma, timing) are accepted and ignored.
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/display/r61529a1.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define CMD_SOFT_RESET          0x01
++#define CMD_DISPLAY_OFF         0x28
++#define CMD_DISPLAY_ON          0x29
++#define CMD_COLUMN_ADDRESS      0x2a
++#define CMD_PAGE_ADDRESS        0x2b
++#define CMD_WRITE_MEMORY        0x2c
++#define CMD_READ_MEMORY         0x2e
++#define CMD_WRITE_CONTINUE      0x3c
++#define CMD_DEVICE_CODE         0xbf
++
++/* Device Code Read: a dummy byte, then the MIPI Alliance code and 1529h. */
++static const uint8_t device_code[] = { 0x00, 0x01, 0x22, 0x15, 0x29 };
++
++static void r61529a1_reset_state(R61529A1State *s)
++{
++    s->command = 0;
++    s->nparams = 0;
++    s->start_column = 0;
++    s->end_column = R61529A1_COLUMNS - 1;
++    s->start_page = 0;
++    s->end_page = R61529A1_PAGES - 1;
++    s->column = 0;
++    s->page = 0;
++    s->display_on = false;
++    s->read_len = 0;
++    s->read_pos = 0;
++}
++
++static void r61529a1_set_read(R61529A1State *s, const uint8_t *data,
++                              uint32_t len)
++{
++    memcpy(s->read, data, len);
++    s->read_len = len;
++    s->read_pos = 0;
++}
++
++void r61529a1_command(R61529A1State *s, uint16_t value)
++{
++    s->command = value;
++    s->nparams = 0;
++    s->read_len = 0;
++
++    switch (s->command) {
++    case CMD_SOFT_RESET:
++        r61529a1_reset_state(s);
++        break;
++    case CMD_DISPLAY_OFF:
++        s->display_on = false;
++        break;
++    case CMD_DISPLAY_ON:
++        s->display_on = true;
++        break;
++    case CMD_WRITE_MEMORY:
++        s->column = s->start_column;
++        s->page = s->start_page;
++        break;
++    case CMD_READ_MEMORY: {
++        uint32_t rgb = s->memory[s->page * R61529A1_COLUMNS + s->column];
++        uint8_t pixel[] = { 0x00, rgb >> 16, rgb >> 8, rgb };
++
++        r61529a1_set_read(s, pixel, sizeof(pixel));
++        break;
++    }
++    case CMD_DEVICE_CODE:
++        r61529a1_set_read(s, device_code, sizeof(device_code));
++        break;
++    }
++}
++
++void r61529a1_param(R61529A1State *s, uint16_t value)
++{
++    uint16_t start, end;
++
++    if (s->nparams < R61529A1_PARAMS) {
++        s->params[s->nparams] = value;
++    }
++    if (++s->nparams != R61529A1_PARAMS) {
++        return;
++    }
++    start = s->params[0] << 8 | s->params[1];
++    end = s->params[2] << 8 | s->params[3];
++    switch (s->command) {
++    case CMD_COLUMN_ADDRESS:
++        s->end_column = MIN(end, R61529A1_COLUMNS - 1);
++        s->start_column = MIN(start, s->end_column);
++        break;
++    case CMD_PAGE_ADDRESS:
++        s->end_page = MIN(end, R61529A1_PAGES - 1);
++        s->start_page = MIN(start, s->end_page);
++        break;
++    }
++}
++
++uint8_t r61529a1_read(R61529A1State *s)
++{
++    if (s->read_pos >= s->read_len) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "r61529a1: read past command %02x's data\n", s->command);
++        return 0;
++    }
++    return s->read[s->read_pos++];
++}
++
++void r61529a1_write_pixel(R61529A1State *s, uint32_t rgb)
++{
++    s->memory[s->page * R61529A1_COLUMNS + s->column] = rgb;
++    if (++s->column > s->end_column) {
++        s->column = s->start_column;
++        if (++s->page > s->end_page) {
++            s->page = s->start_page;
++        }
++    }
++}
++
++static void r61529a1_reset(DeviceState *dev)
++{
++    R61529A1State *s = R61529A1(dev);
++
++    r61529a1_reset_state(s);
++    memset(s->memory, 0, sizeof(s->memory));
++}
++
++static const VMStateDescription r61529a1_vmstate = {
++    .name = TYPE_R61529A1,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(command, R61529A1State),
++        VMSTATE_UINT32(nparams, R61529A1State),
++        VMSTATE_UINT8_ARRAY(params, R61529A1State, R61529A1_PARAMS),
++        VMSTATE_UINT16(start_column, R61529A1State),
++        VMSTATE_UINT16(end_column, R61529A1State),
++        VMSTATE_UINT16(start_page, R61529A1State),
++        VMSTATE_UINT16(end_page, R61529A1State),
++        VMSTATE_UINT16(column, R61529A1State),
++        VMSTATE_UINT16(page, R61529A1State),
++        VMSTATE_BOOL(display_on, R61529A1State),
++        VMSTATE_UINT8_ARRAY(read, R61529A1State, 8),
++        VMSTATE_UINT32(read_len, R61529A1State),
++        VMSTATE_UINT32(read_pos, R61529A1State),
++        VMSTATE_UINT32_ARRAY(memory, R61529A1State,
++                             R61529A1_COLUMNS * R61529A1_PAGES),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void r61529a1_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, r61529a1_reset);
++    dc->vmsd = &r61529a1_vmstate;
++    dc->desc = "Renesas R61529A1 DBI display controller";
++    dc->user_creatable = false;
++}
++
++static const TypeInfo r61529a1_info = {
++    .name = TYPE_R61529A1,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(R61529A1State),
++    .class_init = r61529a1_class_init,
++};
++
++static void r61529a1_register_types(void)
++{
++    type_register_static(&r61529a1_info);
++}
++
++type_init(r61529a1_register_types)
+diff --git a/include/hw/display/omap3_dss.h b/include/hw/display/omap3_dss.h
+index 9fdc194..3cb10e8 100644
+--- a/include/hw/display/omap3_dss.h
++++ b/include/hw/display/omap3_dss.h
+@@ -10,6 +10,7 @@
+ #define HW_DISPLAY_OMAP3_DSS_H
+ 
+ #include "hw/core/sysbus.h"
++#include "hw/display/r61529a1.h"
+ #include "qemu/timer.h"
+ #include "ui/console.h"
+ #include "qom/object.h"
+@@ -26,7 +27,10 @@ struct Omap3DssState {
+     MemoryRegion dsi_iomem;     /* 0x4804fc00 */
+     QemuConsole *con;
+     QEMUTimer *vsync;
++    QEMUTimer *rfbi_frame;
+     qemu_irq irq;
++    /* The DBI panel on the RFBI, if the board has one ("dbi-panel"). */
++    R61529A1State *panel;
+ 
+     uint32_t dss[OMAP3_DSS_BLOCK / 4];
+     uint32_t dispc[OMAP3_DSS_BLOCK / 4];
+diff --git a/include/hw/display/r61529a1.h b/include/hw/display/r61529a1.h
+new file mode 100644
+index 0000000..62b3651
+--- /dev/null
++++ b/include/hw/display/r61529a1.h
+@@ -0,0 +1,44 @@
++/*
++ * Renesas R61529A1 display controller on a MIPI DBI type B bus
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DISPLAY_R61529A1_H
++#define HW_DISPLAY_R61529A1_H
++
++#include "hw/core/qdev.h"
++#include "qom/object.h"
++
++#define TYPE_R61529A1 "r61529a1"
++OBJECT_DECLARE_SIMPLE_TYPE(R61529A1State, R61529A1)
++
++/* The controller's frame memory: 320 columns by 480 pages. */
++#define R61529A1_COLUMNS    320
++#define R61529A1_PAGES      480
++#define R61529A1_PARAMS     4
++
++struct R61529A1State {
++    DeviceState parent_obj;
++
++    uint8_t command;
++    uint32_t nparams;
++    uint8_t params[R61529A1_PARAMS];
++    uint16_t start_column, end_column, start_page, end_page;
++    uint16_t column, page;
++    bool display_on;
++    uint8_t read[8];
++    uint32_t read_len, read_pos;
++    uint32_t memory[R61529A1_COLUMNS * R61529A1_PAGES];
++};
++
++/* A command (the bus's D/CX low), a parameter, and a read cycle. */
++void r61529a1_command(R61529A1State *s, uint16_t value);
++void r61529a1_param(R61529A1State *s, uint16_t value);
++uint8_t r61529a1_read(R61529A1State *s);
++/* One pixel, as x8r8g8b8, of a frame memory write in progress. */
++void r61529a1_write_pixel(R61529A1State *s, uint32_t rgb);
++
++#endif
+-- 
+2.56.1
+

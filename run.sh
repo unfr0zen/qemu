@@ -44,6 +44,8 @@
 #                                   #   system-update slot; --root0 back), as
 #                                   #   a system update switches it
 #   ./run.sh --temperature-sensors # two paired KR1 test peers on Diamond3 BLE
+#   ./run.sh --j49 --lcd-panel P # the panel LCD_ID names on a Display-2.11
+#                                   #   or later: tianma (default) or renesas
 #   ./run.sh --diamond3 [--ui]   # diamond3 (the default machine)
 #   ./run.sh --j49 [--ui]        # j49 from its own image
 #   ./run.sh --diamond [--ui]    # diamond from its own raw NAND
@@ -93,6 +95,7 @@ sleep=0
 hostname=""
 stock_image=""
 temperature_sensors=0
+lcd_panel=""
 mqtt=""
 nic_extra=""
 ssh_port=""
@@ -126,6 +129,7 @@ while [ $# -gt 0 ]; do
         --nand) nand_arg="$2"; shift 2 ;;
         --ui-port) ui_port="$2"; shift 2 ;;
         --temperature-sensors) temperature_sensors=1; shift ;;
+        --lcd-panel) lcd_panel="$2"; shift 2 ;;
         --mqtt) mqtt="$2"; shift 2 ;;
         --nic-extra) nic_extra="$nic_extra,$2"; shift 2 ;;
         --ssh) ssh_port="$2"; shift 2 ;;
@@ -140,6 +144,13 @@ machine=${machine_option:-diamond3}
 if [ "$temperature_sensors" = 1 ] && [ "$machine" != diamond3 ]; then
     echo "ERROR: --temperature-sensors requires diamond3" >&2
     exit 1
+fi
+if [ -n "$lcd_panel" ]; then
+    case "$lcd_panel" in tianma|renesas) ;; *) echo "ERROR: --lcd-panel is tianma or renesas" >&2; exit 1 ;; esac
+    if [ "$machine" != j49 ]; then
+        echo "ERROR: --lcd-panel requires j49" >&2
+        exit 1
+    fi
 fi
 if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
     { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
@@ -275,7 +286,7 @@ if [ "$machine" = j49 ]; then
     # The j49 boots its raw NAND (data + OOB pages), as nand.raw. No
     # image ships here: it carries the unit's data and its owner's
     # credentials.
-    MACHINE_ARGS="-M j49 -m 64M"
+    MACHINE_ARGS="-M j49${lcd_panel:+,lcd-panel=$lcd_panel} -m 64M"
     NAND_PRISTINE="$repo_root/.qemu/nand.raw"
     NAND_STATE_DEFAULT="$repo_root/.qemu/j49-nand-state.raw"
 fi

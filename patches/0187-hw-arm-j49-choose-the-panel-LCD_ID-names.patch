@@ -1,0 +1,149 @@
+From 8f679519ecac7bd334c1a6d82783b827600b4a71 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:33:06 -0500
+Subject: [PATCH 187/188] hw/arm: j49: choose the panel LCD_ID names
+
+Display-2.11 and later boards carry a Tianma or a Renesas panel and
+the kernel reads LCD_ID (GPIO 105) to pick its driver. -machine
+lcd-panel=tianma (the default) or renesas sets that strap.
+---
+ hw/arm/j49.c | 81 ++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 76 insertions(+), 5 deletions(-)
+
+diff --git a/hw/arm/j49.c b/hw/arm/j49.c
+index fa72ba2..eeea15e 100644
+--- a/hw/arm/j49.c
++++ b/hw/arm/j49.c
+@@ -29,6 +29,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/core/cpu.h"
++#include "hw/core/irq.h"
+ #include "hw/core/split-irq.h"
+ #include "hw/misc/em35x_ncp.h"
+ #include "hw/misc/tps65921.h"
+@@ -47,6 +48,24 @@
+ #include "qapi/visitor.h"
+ 
+ #define J49_RAM_SIZE        (64 * MiB)
++
++/*
++ * The j49 machine's options: lcd-panel, the panel a Display-2.11 or later
++ * board carries. Its kernel reads LCD_ID (GPIO 105) once at boot to choose
++ * the driver (board-diamond.c display_2_11_display_init): high for the
++ * Tianma TM025ZDZ01 on its Samsung s6d05a1 controller, the panel of every
++ * earlier board, which never reads the line; low for the Renesas R61529A1.
++ */
++#define TYPE_J49_MACHINE MACHINE_TYPE_NAME("j49")
++OBJECT_DECLARE_SIMPLE_TYPE(J49MachineState, J49_MACHINE)
++
++struct J49MachineState {
++    MachineState parent_obj;
++    char *lcd_panel;
++};
++
++#define J49_GPIO_LCD_ID_BANK    3   /* GPIO 105: bank 4, line 9 */
++#define J49_GPIO_LCD_ID_LINE    9
+ /* The battery reaches ADCIN0 through a divide-by-three (Nest's
+  * nlReadBatteryLevel: volts = 3 * mV / 1000). A charged cell. */
+ #define J49_BATTERY_MV      3900
+@@ -234,7 +253,7 @@ static void j49_init_ncp(Omap3630State *soc)
+                                 qdev_get_gpio_in(DEVICE(&soc->gpio[5]), 22));
+ }
+ 
+-static void nest_omap_init(MachineState *machine, bool diamond)
++static void nest_omap_init(MachineState *machine, bool diamond, bool lcd_id)
+ {
+     Omap3630State *soc;
+     BlockBackend *nand = blk_by_name("nand");
+@@ -309,6 +328,10 @@ static void nest_omap_init(MachineState *machine, bool diamond)
+     i2c_slave_realize_and_unref(ring, soc->i2c[1].bus, &error_fatal);
+     qdev_connect_gpio_out(DEVICE(ring), 0,
+                           qdev_get_gpio_in(DEVICE(&soc->gpio[3]), 12));
++
++    /* LCD_ID, a strap: its level holds through every reset. */
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio[J49_GPIO_LCD_ID_BANK]),
++                                  J49_GPIO_LCD_ID_LINE), lcd_id);
+     wheel = g_new0(struct J49Wheel, 1);
+     wheel->ring = OBJECT(ring);
+     wheel->direction = diamond ? 1 : -1;
+@@ -353,16 +376,49 @@ static void nest_omap_init(MachineState *machine, bool diamond)
+ 
+ static void j49_init(MachineState *machine)
+ {
+-    nest_omap_init(machine, false);
++    nest_omap_init(machine, false,
++                   strcmp(J49_MACHINE(machine)->lcd_panel, "renesas") != 0);
+ }
+ 
+ static void diamond_init(MachineState *machine)
+ {
+-    nest_omap_init(machine, true);
++    nest_omap_init(machine, true, true);
+ }
+ 
+-static void j49_machine_class_init(MachineClass *mc)
++static void j49_instance_init(Object *obj)
+ {
++    J49_MACHINE(obj)->lcd_panel = g_strdup("tianma");
++}
++
++static void j49_finalize(Object *obj)
++{
++    g_free(J49_MACHINE(obj)->lcd_panel);
++}
++
++static char *j49_get_lcd_panel(Object *obj, Error **errp)
++{
++    return g_strdup(J49_MACHINE(obj)->lcd_panel);
++}
++
++static void j49_set_lcd_panel(Object *obj, const char *value, Error **errp)
++{
++    if (strcmp(value, "tianma") != 0 && strcmp(value, "renesas") != 0) {
++        error_setg(errp, "lcd-panel is tianma or renesas, not '%s'", value);
++        return;
++    }
++    g_free(J49_MACHINE(obj)->lcd_panel);
++    J49_MACHINE(obj)->lcd_panel = g_strdup(value);
++}
++
++static void j49_machine_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    object_class_property_add_str(oc, "lcd-panel", j49_get_lcd_panel,
++                                  j49_set_lcd_panel);
++    object_class_property_set_description(oc, "lcd-panel",
++        "The panel LCD_ID names on Display-2.11 and later: tianma "
++        "(default) or renesas");
+     mc->desc = "Nest Learning Thermostat gen 2 (AM3703, 'j49')";
+     mc->init = j49_init;
+     mc->min_cpus = 1;
+@@ -372,7 +428,22 @@ static void j49_machine_class_init(MachineClass *mc)
+     mc->default_ram_id = "j49.ram";
+ }
+ 
+-DEFINE_MACHINE_ARM("j49", j49_machine_class_init)
++static const TypeInfo j49_machine_type = {
++    .name = TYPE_J49_MACHINE,
++    .parent = TYPE_MACHINE,
++    .interfaces = arm_machine_interfaces,
++    .instance_size = sizeof(J49MachineState),
++    .instance_init = j49_instance_init,
++    .instance_finalize = j49_finalize,
++    .class_init = j49_machine_class_init,
++};
++
++static void j49_register_types(void)
++{
++    type_register_static(&j49_machine_type);
++}
++
++type_init(j49_register_types)
+ 
+ static void diamond_machine_class_init(MachineClass *mc)
+ {
+-- 
+2.56.1
+

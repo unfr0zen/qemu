@@ -100,7 +100,13 @@ The page is the diamond3's ([what it shows](qemu.md#the-web-page---ui)), with
 the j49's board behind it:
 
 - the screen: the DSS's 320x320 panel, drawn smaller than the diamond3's
-  (1.75" across to its 2.08"), with the wider black border around it;
+  (1.75" across to its 2.08"), with the wider black border around it.
+  Display-2.11 and later boards carry one of two panels, which the kernel
+  tells apart by LCD_ID: `--lcd-panel tianma` (the default, and every
+  earlier board's panel, scanned out over DPI) or `--lcd-panel renesas`
+  (an R61529A1 the RFBI fills a frame at a time; the screen shows its frame
+  memory). The image's `nlmodel` must be `Display-2.11` or later for the
+  kernel to read LCD_ID;
 - the ring: the ADBS-A320 optical sensor under it. A step of the page's
   wheel (24 to the turn) is 100 sensor counts, a 15° turn of a ring the
   sensor reads at about 2400 counts to the turn, fed in a few counts at
@@ -202,6 +208,8 @@ per patch, applied after the diamond3's (0001–0036):
 | 0122 | DISPC reset clock divisors |
 | 0123 | Selectable WL1271 firmware API version |
 | 0150–0151 | WL1271 RX tracing; RX batches of at most 7 frames |
+| 0187 | LCD_ID (GPIO 105): the panel of a Display-2.11 or later board, `-machine lcd-panel=` |
+| 0188 | RFBI and the Renesas R61529A1 panel, its frame memory on screen |
 
 ## Homebrew Linux
 
@@ -259,7 +267,9 @@ reconnection. This virtual host does not create a host OS USB interface.
 ## Not modelled yet
 
 - Other Thread nodes, and the radio's bootloader, as on the diamond3.
-- The panel's SPI side: the Tianma panel's ID reads `00 00 00`.
+- The Tianma panel's SPI side: its ID reads `00 00 00`.
+- The Renesas panel's tearing effect line and bus timing: the RFBI sends
+  a frame a frame-time after it starts, whatever its TE setting.
 - USB host/OTG host operation and MUSB DMA are not modelled. Peripheral
   PIO supports control, bulk and interrupt transfers at full/high speed.
 - The WL1271's PLT (calibration) mode: the calibrator's `autocalibrate`

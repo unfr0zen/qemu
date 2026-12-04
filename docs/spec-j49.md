@@ -61,6 +61,9 @@ blocks, whose models QEMU dropped in v10; the ones here are new.
 | ADBS-A320 ring sensor | I2C2 `0x57`, MOTION_L on GPIO 108 |
 | LM3530 backlight | I2C3 `0x36` |
 | Panel (Tianma, s6d05a1) | McSPI1 CS0 (not modelled), DPI 24-bit, 320x320 |
+| Panel (Renesas R61529A1), Display-2.11 and later | RFBI 16-bit DBI, stall mode; the framebuffer rotated 180° by DISPC |
+| LCD_ID | GPIO 105, read once at boot on Display-2.11 and later: high the Tianma, low the Renesas |
+| LCD_RESETB | GPIO 109 |
 | EM357 Thread radio | McSPI2 CS0 (spidev 2.0), nRESET GPIO 61, nHOST_INT GPIO 182 |
 | WL1271 | MMC2 (1.8 V, `vmmc2`), WLAN_EN GPIO 103, WLAN_IRQ GPIO 102 |
 | Piezo | GPTIMER11 PWM, nENABLE GPIO 58 |
