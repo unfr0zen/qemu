@@ -53,6 +53,7 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 - `ui/ui.py` — `--ui` web server (`ui/index.html`): screen via QMP screendump streamed over SSE, button/firmware lines via the `flintstone.board` chardev, wheel via a QMP machine property, serial console shared with the terminal. Its HTTP API is the only path to the unit for other tools.
 - `ui/backplate.py` — fake backplate MCU on the sensor UART (framed protocol reverse-engineered from nlclient: temp, PIR, ALS, wiring).
 - `ui/em35x.py` — the EM35x ConnectIP NCP application behind the `em35x-ncp` device's chardev (framing lives in QEMU, the app here).
+- `ui/ezsp_ncp.py` — with `run.sh --zigbee`: unfr0zen's EmberZNet NCP behind the same device with `protocol=spip` (EZSP-SPI), and a Zigbee coordinator for it; `--control` takes scenario commands (`POST /zigbee`, MCP `zigbee`).
 - `ui/spinel_ncp.py` — the onyx's OpenThread spinel NCP application behind the `spinel-ncp` device's chardev (SPI headers in QEMU, spinel here).
 - `ui/mcp_server.py` — MCP server (`nest` in `.mcp.json`) wrapping ui.py's HTTP API: screenshots, recordings (ffmpeg if present), inputs, console, files, clock, backplate, QMP. Requires a running `./run.sh --ui`.
 - `scripts/skip-setup.py` — standalone helper: skip OOB setup on a running unit.

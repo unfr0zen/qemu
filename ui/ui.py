@@ -525,8 +525,18 @@ def backplate_control(spec, want):
         return json.loads(f.readline() or b"{}")
 
 
+def zigbee_control(spec, command):
+    """One line to ezsp_ncp.py's control port, and its JSON answer."""
+    _, host, port = spec.split(":", 2)
+    with socket.create_connection((host, int(port)), timeout=5) as s, \
+            s.makefile("rwb") as f:
+        f.write(command.encode() + b"\n")
+        f.flush()
+        return json.loads(f.readline() or b"{}")
+
+
 def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem=None,
-                 debugger=None, face="steel"):
+                 debugger=None, face="steel", zigbee=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -752,6 +762,23 @@ def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem
                 else:
                     r = qmp.execute(want["execute"], want.get("arguments"))
                 self.send_body(200, "application/json", json.dumps(r).encode())
+            elif self.path == "/zigbee":
+                # {"command": "status"}: one line to the radio model (--zigbee).
+                if not zigbee:
+                    self.send_body(503, "text/plain", b"no zigbee radio (run.sh --zigbee)\n")
+                    return
+                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    want = json.loads(self.rfile.read(n) or b"{}")
+                    r = zigbee_control(zigbee, str(want.get("command") or "status"))
+                except (ValueError, AttributeError):
+                    self.send_body(400, "text/plain", b"bad JSON\n")
+                    return
+                except OSError as e:
+                    self.send_body(502, "text/plain", f"{e}\n".encode())
+                    return
+                self.send_body(400 if "error" in r else 200, "application/json",
+                               json.dumps(r).encode())
             elif self.path == "/backplate":
                 # {"temp": ..., "wires": [...], "detached": true, ...}: {}
                 # reads the state.
@@ -1142,6 +1169,8 @@ def main():
     ap.add_argument("--cleanup", help="directory to remove on exit")
     ap.add_argument("--backplate", metavar="tcp:HOST:PORT",
                     help="backplate.py's --control, for /backplate")
+    ap.add_argument("--zigbee", metavar="tcp:HOST:PORT",
+                    help="ezsp_ncp.py's --control, for /zigbee")
     args = ap.parse_args()
     if args.gdb and args.fs and args.gdb != args.fs:
         ap.error("--gdb and --fs must share the same debugger endpoint")
@@ -1175,7 +1204,7 @@ def main():
     server = Server(("127.0.0.1", args.port),
                     make_handler(board, log, screen, qmp, parse_pins(args.pins),
                                  args.name, backplate,
-                                 filesystem, debugger, args.face))
+                                 filesystem, debugger, args.face, args.zigbee))
     if log and args.keyboard and os.isatty(0):
         threading.Thread(target=Keyboard(log, qmp, args.parent).run,
                          daemon=True).start()

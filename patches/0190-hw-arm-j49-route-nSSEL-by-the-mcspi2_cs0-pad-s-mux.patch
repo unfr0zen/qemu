@@ -1,0 +1,101 @@
+From fa7dc510dcdbcd6012d5c3235fcf1035b76f664d Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:25:47 -0500
+Subject: [PATCH] hw/arm: j49: route nSSEL by the mcspi2_cs0 pad's mux
+
+The radio's chip select is the pad mcspi2_cs0, at 0x480021dc: McSPI2's
+chip select 0 in mux mode 0, GPIO 181 in mode 4. Nest's zb-loader and
+nestlocal mux it to the GPIO and drive it themselves, as the McSPI driver
+drops chip select after every message, and an EZSP-SPI transaction spans
+several; nSSEL now follows whichever the pad is muxed to.
+---
+ hw/arm/j49.c | 55 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/j49.c b/hw/arm/j49.c
+index fa72ba2..9dc8639 100644
+--- a/hw/arm/j49.c
++++ b/hw/arm/j49.c
+@@ -29,6 +29,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/core/cpu.h"
++#include "hw/core/irq.h"
+ #include "hw/core/split-irq.h"
+ #include "hw/misc/em35x_ncp.h"
+ #include "hw/misc/tps65921.h"
+@@ -214,20 +215,68 @@ static void j49_init_wifi(Omap3630State *soc, DeviceState *board)
+                                 qdev_get_gpio_in(DEVICE(&soc->gpio[3]), 6));
+ }
+ 
++/*
++ * The pad mcspi2_cs0 (0x480021dc, as the kernel's omap_mux names it): mux
++ * mode 0 is McSPI2's chip select 0, mode 4 GPIO 181, which Nest's zb-loader
++ * and /etc/init.d/ncp, and nestlocal, drive as the radio's chip select: the
++ * McSPI driver releases it after every message, and a transaction takes
++ * several. nSSEL follows the one the pad is muxed to.
++ */
++#define J49_PADCONF_MCSPI2_CS0  0x1dc
++#define J49_PAD_MODE_GPIO       4
++
++struct J49ChipSelect {
++    Omap3630State *soc;
++    qemu_irq nssel;
++    bool mcspi, gpio;           /* each source's level */
++};
++
++static void j49_cs_update(struct J49ChipSelect *cs)
++{
++    uint32_t word = cs->soc->scm.regs[J49_PADCONF_MCSPI2_CS0 / 4];
++    uint16_t pad = extract32(word, (J49_PADCONF_MCSPI2_CS0 & 3) * 8, 16);
++
++    qemu_set_irq(cs->nssel,
++                 (pad & 7) == J49_PAD_MODE_GPIO ? cs->gpio : cs->mcspi);
++}
++
++static void j49_cs_mcspi(void *opaque, int n, int level)
++{
++    struct J49ChipSelect *cs = opaque;
++
++    cs->mcspi = level;
++    j49_cs_update(cs);
++}
++
++static void j49_cs_gpio(void *opaque, int n, int level)
++{
++    struct J49ChipSelect *cs = opaque;
++
++    cs->gpio = level;
++    j49_cs_update(cs);
++}
++
+ /*
+  * The EM357 radio (board-diamond.c j49_zigbee_device, spidev2.0): on McSPI2
+- * chip select 0, nRESET on GPIO 61 and nHOST_INT into GPIO 182. The j49
+- * wires no nWAKE. -global em35x-ncp.chardev=... attaches qemu/ui/em35x.py.
++ * chip select 0 (or GPIO 181, above), nRESET on GPIO 61 and nHOST_INT into
++ * GPIO 182. The j49 wires no nWAKE. -global em35x-ncp.chardev=... attaches
++ * qemu/ui/em35x.py.
+  */
+ static void j49_init_ncp(Omap3630State *soc)
+ {
+     DeviceState *ncp = qdev_new(TYPE_EM35X_NCP);
++    struct J49ChipSelect *cs = g_new0(struct J49ChipSelect, 1);
+ 
+     qdev_realize_and_unref(ncp, qdev_get_child_bus(DEVICE(&soc->mcspi[1]),
+                                                    "spi"),
+                            &error_fatal);
++    cs->soc = soc;
++    cs->mcspi = cs->gpio = true;
++    cs->nssel = qdev_get_gpio_in_named(ncp, EM35X_NCP_NSSEL, 0);
+     qdev_connect_gpio_out(DEVICE(&soc->mcspi[1]), 0,
+-                          qdev_get_gpio_in_named(ncp, EM35X_NCP_NSSEL, 0));
++                          qemu_allocate_irq(j49_cs_mcspi, cs, 0));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[5]), 21,
++                          qemu_allocate_irq(j49_cs_gpio, cs, 0));
+     qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 29,
+                           qdev_get_gpio_in_named(ncp, EM35X_NCP_NRESET, 0));
+     qdev_connect_gpio_out_named(ncp, EM35X_NCP_NHOST_INT, 0,
+-- 
+2.56.1
+

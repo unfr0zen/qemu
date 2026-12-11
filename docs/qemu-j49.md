@@ -132,6 +132,13 @@ the diamond3, built for the EM357 (`Sep 23 2015 16:39:22`), whose command
 table has `SetTransmitHookActive` (0x6991) where the diamond3's has
 0x6993/0x6994; `--board j49` reports that build and answers that command. The
 radio's EUI-64 is the unit's own, from its environment's `hwaddr1`.
+Chip select is the pad `mcspi2_cs0` (0x480021dc): McSPI2's chip select 0
+in mux mode 0, GPIO 181 in mode 4, which Nest's zb-loader and nestlocal
+take and drive themselves (the McSPI driver drops chip select after every
+message); nSSEL follows whichever the pad is muxed to. `run.sh --j49 --ui
+--zigbee` puts `ui/ezsp_ncp.py --board j49` on the radio instead, as on the
+diamond3 ([qemu.md](qemu.md)): its nWAKE follows chip select, so a chip
+select held long enough wakes it.
 
 ## WiFi and network
 
@@ -210,6 +217,7 @@ per patch, applied after the diamond3's (0001–0036):
 | 0150–0151 | WL1271 RX tracing; RX batches of at most 7 frames |
 | 0187 | LCD_ID (GPIO 105): the panel of a Display-2.11 or later board, `-machine lcd-panel=` |
 | 0188 | RFBI and the Renesas R61529A1 panel, its frame memory on screen |
+| 0190 | The radio's nSSEL follows the pad `mcspi2_cs0`'s mux: McSPI2's chip select 0, or GPIO 181 |
 
 ## Homebrew Linux
 

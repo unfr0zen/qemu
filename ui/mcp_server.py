@@ -941,6 +941,10 @@ def t_usb(a):
     return [text(json.loads(post("/usb", want)))]
 
 
+def t_zigbee(a):
+    return [text(json.loads(post("/zigbee", {"command": a.get("command") or "status"}, timeout=15)))]
+
+
 def t_backplate(a):
     want = {k: v for k, v in a.items() if v is not None}
     return [text(json.loads(post("/backplate", want, timeout=15)))]
@@ -1055,6 +1059,11 @@ TOOLS = {
                  "For schedule tests set the time, then reboot (qmp system_reset; the RTC keeps it), then let points pass.",
                  schema({"time": d(STR, "+40m, -2h, +90s, +1d; HH:MM[:SS] today; YYYY-MM-DD HH:MM[:SS]; or host to match the host's clock")},
                         ["time"])),
+    "zigbee": (t_zigbee, "The Zigbee radio model (run.sh --ui --zigbee): unfr0zen's EmberZNet NCP over EZSP-SPI and the network "
+               "it joins. One command: status (the chip awake or asleep, its role, polling and counters); permit SECONDS (the "
+               "coordinator permits joining); parent on|off (the unit's parent answers or not); zcl EP CLUSTER HEX (the "
+               "coordinator sends a ZCL frame, held by the parent for a sleeping unit); counters reset.",
+               schema({"command": d(STR, "status (default), permit SECONDS, parent on|off, zcl EP CLUSTER HEX, counters reset")})),
     "backplate": (t_backplate, "The simulated backplate's room and wiring, changed while running; with no arguments, its state "
                   "(also the circuits the unit has switched on). The room drifts to ambient over room_tau and heats/cools at the rates while switched. "
                   "RT1061 supports temp, rh, als, battery_mv and c_wire_mv only; c_wire_mv changes both C-wire sense inputs, not stored diagnostics.",
@@ -1085,9 +1094,9 @@ status first to see whether it is up. screenshot / capture_frames show the
 screen; press_button, turn_wheel and input_sequence are the device's
 inputs; record_start/record_stop make a video. console_exec runs shell
 commands as root; pull_file/push_file move files. set_time moves the
-guest's clock; backplate sets the simulated room and wiring; usb plugs or
-unplugs the host USB cable. Console tools return a
-cursor: pass it as `since` to console_read/console_wait so nothing printed
+guest's clock; backplate sets the simulated room and wiring; zigbee
+drives the Zigbee radio model (run.sh --zigbee); usb plugs or unplugs the
+host USB cable. Console tools return a cursor: pass it as `since` to console_read/console_wait so nothing printed
 in between is missed. gdb provides ARM CPU debugging: attach pauses, continue
 runs asynchronously, status polls for stops, interrupt pauses, and detach
 resumes and releases the debugger for filesystem transfers. Do not use QMP

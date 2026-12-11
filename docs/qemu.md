@@ -184,6 +184,25 @@ across a restart of the script. Its docstring lists the commands and
 replies; `--debug` logs the stream. Without `--ui` no chip is attached and
 the firmware sees the radio as absent.
 
+`run.sh --ui --zigbee` puts unfr0zen's EmberZNet network co-processor on
+the radio instead, for nestlocal's `-zigbee`: the device runs with
+`protocol=spip` (Silicon Labs' EZSP-SPI framing: the command and its 0xa7,
+0xff until the answer, the answer and its 0xa7) and `ui/ezsp_ncp.py` is the
+chip. It boots the diamond3's image as the Thread RCP and reboots it into
+the NCP on its command 6, as unfr0zen's image does; answers the EZSP
+frames nestlocal sends; sleeps and wakes as the em260 library's main loop
+does (deep sleep when a command asks and no callback waits; the diamond3's
+nWAKE handshake; on the j49, a chip select held long enough); polls a
+parent as the NCP's polling plugin does; and plays a coordinator whose
+network permits joining on request, holds a sleeping unit's messages
+7.68 s, answers Time reads and interviews a new device. The docstring says
+which behaviour comes from where and what is assumed (boot, wake and join
+times). With `--zigbee`, `run.sh` gives the script's control port to
+`ui.py`, whose `POST /zigbee` the MCP `zigbee` tool uses: `status` (awake
+or asleep, the role, polling, counters), `permit SECONDS`, `parent
+on|off`, `zcl EP CLUSTER HEX`. Stock wpantund, which speaks ConnectIP,
+finds no radio it knows; nestlocal stops it.
+
 ### Driving it from an agent (MCP)
 
 `ui/mcp_server.py` is an MCP server (stdio, standard library only) over
@@ -626,6 +645,7 @@ The machine is a patch series on QEMU v11.0.0 (`98b060d`) in
 | 0035 | Vivante rasteriser: a pixel on an edge two triangles share is drawn exactly once (no dotted seams) |
 | 0036 | i.MX PWM1-4 (the registers `pwm-imx` programs), PWM1's frequency and the piezo enable (GPIO1_IO05) reported on `flintstone.board` |
 | 0110 | i.MX GPT: the counter runs on the virtual clock, so the guest's clock keeps real time while a device model holds the vCPU thread (the GPU's software draws); before, it lost that time and ran at about two thirds under UI load |
+| 0189 | `em35x-ncp`: `protocol=spip`, Silicon Labs' EZSP-SPI framing on the same port, its answers and nHOST_INT from the model (`ui/ezsp_ncp.py`) |
 
 ## Debugging
 

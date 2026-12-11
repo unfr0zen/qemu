@@ -14,6 +14,9 @@
 #                                   #   The terminal stays the console too
 #                                   #   (Ctrl-] or Ctrl-A X quits).
 #   ./run.sh --ui --opentherm     # synthetic boiler events (dedicated guest log)
+#   ./run.sh --ui --zigbee        # the radio runs unfr0zen's EmberZNet NCP
+#                                   #   over EZSP-SPI (ui/ezsp_ncp.py) on a
+#                                   #   Zigbee network, for nestlocal -zigbee
 #   ./run.sh --ui --nlclient FILE # isolated NAND, install FILE after boot
 #   ./run.sh --no-usb            # disable automatic Linux USB attachment
 #   ./run.sh --usb               # require USB (macOS: export over USB/IP)
@@ -87,6 +90,7 @@ fi
 # Options of our own, before anything QEMU should see.
 ui=0
 opentherm=0
+zigbee=0
 usb=auto
 ui_port="${UI_PORT:-8075}"
 cloud=0
@@ -119,6 +123,7 @@ while [ $# -gt 0 ]; do
         --root1) root=1; shift ;;
         --ui) ui=1; shift ;;
         --opentherm) opentherm=1; shift ;;
+        --zigbee) zigbee=1; shift ;;
         --usb) usb=1; shift ;;
         --no-usb) usb=0; shift ;;
         --cloud) cloud=1; shift ;;
@@ -155,6 +160,10 @@ fi
 if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
     { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
     echo "ERROR: --opentherm needs diamond3 or onyx, --ui and --ssh PORT or --fs rw" >&2
+    exit 1
+fi
+if [ "$zigbee" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != j49 ]; }; }; then
+    echo "ERROR: --zigbee needs diamond3 or j49, and --ui" >&2
     exit 1
 fi
 if [ "$machine" = mimxrt1061 ]; then
@@ -533,6 +542,10 @@ if [ "$ui" = 1 ]; then
     bp_port=$(pick_port $((hmp_port + 1)))
     ncp_port=$(pick_port $((bp_port + 1)))
     bpctl_port=$(pick_port $((ncp_port + 1)))
+    # The radio model's control port (--zigbee): a host process, beside QEMU.
+    zbctl_port=$(pick_port 8150)
+    NCP_PROTOCOL=""
+    [ "$zigbee" = 1 ] && NCP_PROTOCOL=" -global driver=em35x-ncp,property=protocol,value=spip"
     FS_UI_ARGS=""
     FS_QEMU_ARGS=""
     fs_endpoint=""
@@ -573,7 +586,7 @@ PY
         SERIAL_ARGS="-serial chardev:con -serial null -serial chardev:bp"
         BOARD_ARGS="-global driver=j49.board,property=chardev,value=boardui \
 -chardev socket,id=ncp,host=$bind,port=$ncp_port,server=on,wait=off,nodelay=on \
--global driver=em35x-ncp,property=chardev,value=ncp \
+-global driver=em35x-ncp,property=chardev,value=ncp$NCP_PROTOCOL \
 -global driver=j49.board,property=poweroff-exit,value=on"
         PINS="button=HU-BUTTON,poweroff=POWEROFF,wifi_enable=WIFI-ENABLE,beeper_en=BEEPER-EN"
     elif [ "$machine" = diamond ]; then
@@ -587,7 +600,7 @@ PY
         SERIAL_ARGS="-serial chardev:con -serial null -serial null -serial null -serial none -serial chardev:bp"
         BOARD_ARGS="-global driver=flintstone.board,property=chardev,value=boardui \
 -chardev socket,id=ncp,host=$bind,port=$ncp_port,server=on,wait=off,nodelay=on \
--global driver=em35x-ncp,property=chardev,value=ncp \
+-global driver=em35x-ncp,property=chardev,value=ncp$NCP_PROTOCOL \
 -global driver=flintstone.board,property=poweroff-exit,value=on"
         PINS="button=HU-BUTTON,poweroff=POWEROFF,wifi_reset=WIFI-RESET,hall_enable=HALL-ENABLE,vbatt_en=VBATT-EN,beeper_en=BEEPER-EN"
     fi
@@ -626,6 +639,7 @@ $FS_QEMU_ARGS $SERIAL_ARGS $BOARD_ARGS \
         --pins "$PINS" \
         --name "Nest $machine" \
         --backplate "tcp:127.0.0.1:$bpctl_port" \
+        $([ "$zigbee" = 1 ] && echo --zigbee "tcp:127.0.0.1:$zbctl_port") \
         $FS_UI_ARGS \
         --parent $$ --cleanup "$ui_dir" < "$ui_stdin" &
     if [ "$opentherm" = 1 ]; then
@@ -651,12 +665,18 @@ $FS_QEMU_ARGS $SERIAL_ARGS $BOARD_ARGS \
     if [ "$machine" = diamond ]; then
         python3 "$script_path/boards/diamond/diamond_radio.py" \
             --serial "tcp:127.0.0.1:$ncp_port" --parent $$ &
+    elif [ "$zigbee" = 1 ]; then
+        # shellcheck disable=SC2086 # NCP_ARGS is a word list
+        python3 "$script_path/ui/ezsp_ncp.py" ${NCP_ARGS:---board diamond3} \
+            --serial "tcp:127.0.0.1:$ncp_port" \
+            --control "tcp:127.0.0.1:$zbctl_port" --parent $$ &
     else
         python3 "$script_path/ui/em35x.py" $NCP_ARGS \
             --serial "tcp:127.0.0.1:$ncp_port" --parent $$ &
     fi
     echo "$machine UI: http://127.0.0.1:$http_port" >&2
     echo "  board tcp:$board_port · qmp tcp:$qmp_port · console tcp:$console_port · hmp tcp:$hmp_port · backplate tcp:$bp_port (control $bpctl_port) · ncp tcp:$ncp_port" >&2
+    [ "$zigbee" = 1 ] && echo "  zigbee radio control tcp:$zbctl_port" >&2
 fi
 
 USB_ARGS=""
