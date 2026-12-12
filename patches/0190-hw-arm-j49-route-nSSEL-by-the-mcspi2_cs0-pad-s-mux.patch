@@ -1,4 +1,4 @@
-From fa7dc510dcdbcd6012d5c3235fcf1035b76f664d Mon Sep 17 00:00:00 2001
+From 0c9e069bec0cd8d96bdac15dcf31f3223bd9b23d Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 09:25:47 -0500
 Subject: [PATCH] hw/arm: j49: route nSSEL by the mcspi2_cs0 pad's mux
@@ -9,22 +9,14 @@ nestlocal mux it to the GPIO and drive it themselves, as the McSPI driver
 drops chip select after every message, and an EZSP-SPI transaction spans
 several; nSSEL now follows whichever the pad is muxed to.
 ---
- hw/arm/j49.c | 55 +++++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 52 insertions(+), 3 deletions(-)
+ hw/arm/j49.c | 54 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 3 deletions(-)
 
 diff --git a/hw/arm/j49.c b/hw/arm/j49.c
-index fa72ba2..9dc8639 100644
+index 32a4f6e..a336770 100644
 --- a/hw/arm/j49.c
 +++ b/hw/arm/j49.c
-@@ -29,6 +29,7 @@
- #include "hw/core/qdev-properties.h"
- #include "hw/core/qdev-properties-system.h"
- #include "hw/core/cpu.h"
-+#include "hw/core/irq.h"
- #include "hw/core/split-irq.h"
- #include "hw/misc/em35x_ncp.h"
- #include "hw/misc/tps65921.h"
-@@ -214,20 +215,68 @@ static void j49_init_wifi(Omap3630State *soc, DeviceState *board)
+@@ -234,20 +234,68 @@ static void j49_init_wifi(Omap3630State *soc, DeviceState *board)
                                  qdev_get_gpio_in(DEVICE(&soc->gpio[3]), 6));
  }
  
@@ -97,5 +89,5 @@ index fa72ba2..9dc8639 100644
                            qdev_get_gpio_in_named(ncp, EM35X_NCP_NRESET, 0));
      qdev_connect_gpio_out_named(ncp, EM35X_NCP_NHOST_INT, 0,
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 
