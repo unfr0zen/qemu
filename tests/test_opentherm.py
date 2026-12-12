@@ -62,3 +62,53 @@ def test_cycle_has_all_modes():
     assert any(s["HotWaterActive"] for s in samples)
     assert any(s["FaultIndication"] for s in samples)
     assert any(s["CentralHeatingWaterPressure"] is None for s in samples)
+
+
+def room(temp, *wires, ambient=10.0, max_supply=None):
+    r = {"temp": temp, "ambient": ambient, "circuits": [opentherm.WIRE_INDEX[w] for w in wires]}
+    if max_supply is not None:
+        r["max_supply"] = max_supply
+    return r
+
+
+def test_loop_fires_on_the_heat_call_up_to_the_supply_limit():
+    b = opentherm.Boiler()
+    at = 1796000000
+    idle, rate = b.control(at, room(19.0))
+    assert records(idle)[opentherm.DIAG]["SourceOn"] == 0
+    flows = []
+    for i in range(1, 60):
+        data, rate = b.control(at + 30 * i, room(19.0, "W1", max_supply=50.0))
+        diag = records(data)[opentherm.DIAG]
+        assert diag["CentralHeatingActive"] == 1 and diag["SourceOn"] == 1
+        flows.append(diag["BoilerSupplyWaterOutTemp"])
+    assert flows == sorted(flows) and 49.0 < flows[-1] <= 50.0
+    assert data.rstrip().endswith("BoilerSupplySetTemp 50.0")
+    assert records(data)[opentherm.COUNTERS]["SuccessfulBurnerStarts"] == \
+        records(idle)[opentherm.COUNTERS]["SuccessfulBurnerStarts"] + 1
+    # A lower limit heats the room more slowly.
+    assert rate == opentherm.heat_rate(flows[-1], 19.0) < opentherm.heat_rate(70.0, 19.0)
+    off, rate = b.control(at + 30 * 61, room(19.0))
+    assert records(off)[opentherm.DIAG]["SourceOn"] == 0
+    assert records(off)[opentherm.DIAG]["BoilerSupplyWaterOutTemp"] < flows[-1]
+
+
+def test_loop_heats_hot_water_on_star():
+    b = opentherm.Boiler()
+    at = 1796000000
+    b.control(at, room(20.0))
+    data, _ = b.control(at + 600, room(20.0, "STAR"))
+    diag = records(data)[opentherm.DIAG]
+    assert diag["HotWaterActive"] == 1 and diag["CentralHeatingActive"] == 0
+    assert diag["HotWaterTemperature"] > 45.0
+
+
+def test_supply_value_reads_the_workers_record():
+    assert opentherm.supply_value([opentherm.TAG_VALUE, 812, 1796000000, 60 << 16]) == 60.0
+    assert opentherm.supply_value([opentherm.TAG_VALUE, 812, 1796000000]) is None
+    assert opentherm.supply_value([0, 812, 1796000000, 60 << 16]) is None
+
+
+def test_a_guest_boiler_leaves_the_control_record_to_nlclient():
+    data, _ = opentherm.Boiler(control=False).control(1796000000, room(20.0, "W1"))
+    assert opentherm.CONTROL not in records(data) and opentherm.DIAG in records(data)

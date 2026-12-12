@@ -140,7 +140,7 @@ separate firmware files are required.
 | `--cloud` | internet access (default: DHCP only) |
 | `--mqtt HOST[:PORT]` | guest reaches a broker at `10.0.2.100:1883` |
 | `--zigbee` | with `--ui`: the radio runs unfr0zen's EmberZNet NCP (`ui/ezsp_ncp.py`) on a simulated Zigbee network, for nestlocal `-zigbee` |
-| `--opentherm` | generate synthetic boiler events in a diamond3 or onyx guest; needs `--ui --ssh PORT` (diamond3 also supports `--ui --fs rw`) |
+| `--opentherm` | simulate a boiler on the heat call (diamond3; a scripted cycle on onyx), its events in nlclient's event log; needs `--ui --ssh PORT` |
 | `--no-provision` | boot the NAND unmodified |
 | `--sleep` | keep the stock 20 s screen timeout |
 | `--host-gpu` | request experimental host GPU rendering (automatic for native diamond3 on Linux/macOS; software fallback) |
@@ -176,28 +176,24 @@ root's password, keep the display on, save Wi-Fi and finish setup, so the filesy
 
 ## OpenTherm telemetry simulation
 
-The simulator exercises nestlocal's native event-log parser, not the Heat Link radio or the boiler's electrical
-interface. Use an isolated NAND with a nestlocal build supporting `-event-log`; set this argument in its test
-configuration (`/etc/nestlocal/options`) along with the forwarded broker and restart nestlocal:
-
-```text
--mqtt tcp://10.0.2.100:1883
--event-log /tmp/unfr0zen-opentherm.nlevent
-```
-
-Run the emulator with the test broker and simulated boiler:
+The simulator exercises nestlocal's native event-log parser and its live supply limit, not the Heat Link radio
+or the boiler's electrical interface. It appends native-format records (capabilities, counters, diagnostics,
+the maximum supply setting) to nlclient's own event log, `/nestlabs/var/log/nlevent`, so nestlocal needs no
+option for it and keeps reading nlclient's own records: its requested temperatures (`RethinkStateResults`) and
+paired sensors' readings among them. Use a disposable NAND copy. Point nestlocal at the forwarded broker
+(`-mqtt tcp://10.0.2.100:1883`) and run:
 
 ```sh
 ./run.sh --ui --ssh 2222 --mqtt HOST:PORT --opentherm
 ```
 
-Every 30 seconds it produces native-format diagnostics, capabilities, counters, requested temperatures and a
-maximum supply setting. It cycles through idle, heating, hot water, fault and unsupported-readings scenarios.
-The guest log is a dedicated temporary file, atomically replaced on every sample; no native event log or
-heating settings are changed. The alternate event-log path also replaces the occupancy log input for this
-test run. The stock radio and native thermostat's heating remain unchanged.
+Every 30 seconds the boiler answers the backplate: it fires on the heat call (W1 or AUX/W2) and on STAR for hot
+water, and its flow temperature approaches the maximum supply temperature nlclient holds, which unfr0zen's
+nlclient worker reports in `/var/run/unfr0zen/supply-value` (75 °C until it does). The room heats as fast as
+the flow lets it: the backplate's `heat_rate` follows the flow's lead over the room, so a lower supply limit set
+through nestlocal heats the room more slowly. On onyx, whose backplate has no relays, it plays the scripted cycle.
 
-For a specific scenario, start without `--opentherm` and run the producer separately, using the UI port shown
+For a scripted scenario, start without `--opentherm` and run the producer separately, using the UI port shown
 by the launcher:
 
 ```sh
@@ -206,7 +202,7 @@ python3 scripts/opentherm.py --ui-port 8075 --scenario fault --count 1
 python3 scripts/opentherm.py --scenario missing --count 1 --output /tmp/opentherm.nlevent
 ```
 
-With a writable debugger file channel instead of SSH, pass `--via sidechannel`. Stop the producer to exercise
+`cycle` plays idle, heating, hot water, fault and unsupported readings in turn. Stop the producer to exercise
 stale diagnostics; live measurements become unavailable when their measurement time is 15 minutes old.
 The same generator can produce parser fixtures without running QEMU.
 

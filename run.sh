@@ -13,7 +13,8 @@
 #                                   #   and the console. Prints its URL.
 #                                   #   The terminal stays the console too
 #                                   #   (Ctrl-] or Ctrl-A X quits).
-#   ./run.sh --ui --opentherm     # synthetic boiler events (dedicated guest log)
+#   ./run.sh --ui --opentherm     # a simulated boiler on the heat call,
+#                                   #   its events in nlclient's event log
 #   ./run.sh --ui --zigbee        # the radio runs unfr0zen's EmberZNet NCP
 #                                   #   over EZSP-SPI (ui/ezsp_ncp.py) on a
 #                                   #   Zigbee network, for nestlocal -zigbee
@@ -157,9 +158,9 @@ if [ -n "$lcd_panel" ]; then
         exit 1
     fi
 fi
-if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ "$fs_mode" = ro ] || [ -n "$stock_image" ] ||
-    { [ -z "$ssh_port" ] && [ "$fs_mode" != rw ]; }; }; then
-    echo "ERROR: --opentherm needs diamond3 or onyx, --ui and --ssh PORT or --fs rw" >&2
+if [ "$opentherm" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ -n "$stock_image" ] ||
+    [ -z "$ssh_port" ]; }; then
+    echo "ERROR: --opentherm needs diamond3 or onyx, --ui and --ssh PORT" >&2
     exit 1
 fi
 if [ "$zigbee" = 1 ] && { [ "$ui" != 1 ] || { [ "$machine" != diamond3 ] && [ "$machine" != j49 ]; }; }; then
@@ -643,9 +644,7 @@ $FS_QEMU_ARGS $SERIAL_ARGS $BOARD_ARGS \
         $FS_UI_ARGS \
         --parent $$ --cleanup "$ui_dir" < "$ui_stdin" &
     if [ "$opentherm" = 1 ]; then
-        opentherm_via=ssh
-        [ "$fs_mode" = rw ] && opentherm_via=sidechannel
-        python3 "$script_path/scripts/opentherm.py" --ui-port "$http_port" --via "$opentherm_via" --parent $$ &
+        python3 "$script_path/scripts/opentherm.py" --ui-port "$http_port" --parent $$ &
     fi
     # The fake backplate (sensor) MCU on the sensor-MCU serial: answers
     # the front unit and streams bright ALS samples so nlclient lights

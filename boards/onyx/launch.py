@@ -155,7 +155,8 @@ def launch(args):
             children.append(ui)
             if args.opentherm:
                 children.append(subprocess.Popen([sys.executable, str(REPO / "scripts/opentherm.py"),
-                                                  "--ui-port", str(http), "--parent", str(os.getpid())],
+                                                  "--ui-port", str(http), "--scenario", "cycle",
+                                                  "--parent", str(os.getpid())],
                                                  stdin=subprocess.DEVNULL))
             qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL)
             children.append(qemu)
