@@ -1,0 +1,452 @@
+From 2f6c46f121df1e35b9dc20b31a21e7ebd49d9888 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 2/5] hw/dma: RT1061 eDMA
+
+The RT1061 eDMA for peripheral transfers.
+---
+ hw/dma/meson.build   |   2 +
+ hw/dma/rt1061_edma.c | 421 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 423 insertions(+)
+ create mode 100644 hw/dma/rt1061_edma.c
+
+diff --git a/hw/dma/meson.build b/hw/dma/meson.build
+index a359a20..3d97c89 100644
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -13,3 +13,5 @@ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3_sdma.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
++
++system_ss.add(when: 'CONFIG_MIMXRT1061', if_true: files('rt1061_edma.c'))
+diff --git a/hw/dma/rt1061_edma.c b/hw/dma/rt1061_edma.c
+new file mode 100644
+index 0000000..7e0f83c
+--- /dev/null
++++ b/hw/dma/rt1061_edma.c
+@@ -0,0 +1,421 @@
++/*
++ * i.MX RT1061 eDMA and DMAMUX.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/units.h"
++#include "qemu/bswap.h"
++#include "qemu/main-loop.h"
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++
++#define TYPE_RT1061_EDMA "rt1061-edma"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Edma, RT1061_EDMA)
++
++#define EDMA_TCD_BASE 0x1000
++#define EDMA_TCD_SIZE 0x20
++#define EDMA_CHANNELS 32
++#define EDMA_ERROR_IRQ 16
++#define EDMA_CR    0x00
++#define EDMA_ES    0x04
++#define EDMA_ERQ   0x0c
++#define EDMA_EEI   0x14
++#define EDMA_CEEI  0x18
++#define EDMA_SEEI  0x19
++#define EDMA_CERQ  0x1a
++#define EDMA_SERQ  0x1b
++#define EDMA_CDNE  0x1c
++#define EDMA_SSRT  0x1d
++#define EDMA_CERR  0x1e
++#define EDMA_CINT  0x1f
++#define EDMA_INT   0x24
++#define EDMA_ERR   0x2c
++#define EDMA_HRS   0x34
++#define EDMA_EARS  0x44
++#define EDMA_PRI   0x100
++#define EDMA_HALT  BIT(5)
++
++#define DMAMUX_SOURCES 128
++#define DMAMUX_ALWAYS  BIT(29)
++#define DMAMUX_TRIGGER BIT(30)
++#define DMAMUX_ENABLE  BIT(31)
++
++#define TCD_START    BIT(0)
++#define TCD_INTMAJOR BIT(1)
++#define TCD_INTHALF  BIT(2)
++#define TCD_DREQ     BIT(3)
++#define TCD_ESG      BIT(4)
++#define TCD_LINK     BIT(5)
++#define TCD_DONE     BIT(7)
++
++struct Rt1061Edma {
++    SysBusDevice parent_obj;
++    MemoryRegion mmio;
++    MemoryRegion mux_mmio;
++    uint32_t mux[EDMA_CHANNELS];
++    bool requests[DMAMUX_SOURCES];
++    QEMUBH *request_bh;
++    qemu_irq irq[EDMA_ERROR_IRQ + 1];
++    uint8_t regs[0x120];
++    uint8_t tcd[EDMA_CHANNELS][EDMA_TCD_SIZE];
++    bool active;
++};
++
++static void rt1061_edma_irqs(Rt1061Edma *s)
++{
++    uint32_t pending = ldl_le_p(&s->regs[EDMA_INT]);
++    uint32_t error = ldl_le_p(&s->regs[EDMA_ERR]);
++
++    for (int i = 0; i < EDMA_ERROR_IRQ; i++) {
++        qemu_set_irq(s->irq[i], !!((pending | (pending >> 16)) & BIT(i)));
++    }
++    qemu_set_irq(s->irq[EDMA_ERROR_IRQ],
++                 !!(error & ldl_le_p(&s->regs[EDMA_EEI])));
++}
++
++static void rt1061_edma_transfer(Rt1061Edma *s, unsigned int ch)
++{
++    uint8_t *t = s->tcd[ch];
++    uint32_t cr = ldl_le_p(&s->regs[EDMA_CR]);
++    uint16_t csr = lduw_le_p(t + 0x1c) & ~(TCD_START | TCD_DONE);
++    uint16_t attr = lduw_le_p(t + 0x06);
++    uint16_t citer = lduw_le_p(t + 0x16);
++    uint16_t biter = lduw_le_p(t + 0x1e);
++    uint32_t src = ldl_le_p(t);
++    uint32_t dst = ldl_le_p(t + 0x10);
++    uint32_t count = ldl_le_p(t + 0x08);
++    int16_t soff = lduw_le_p(t + 0x04);
++    int16_t doff = lduw_le_p(t + 0x14);
++    static const unsigned int sizes[] = { 1, 2, 4, 8, 0, 32, 0, 0 };
++    unsigned int ssize = sizes[extract32(attr, 8, 3)];
++    unsigned int dsize = sizes[extract32(attr, 0, 3)];
++    unsigned int beat = MAX(ssize, dsize);
++    uint32_t smask = (1u << extract32(attr, 11, 5)) - 1;
++    uint32_t dmask = (1u << extract32(attr, 3, 5)) - 1;
++    uint32_t error = BIT(3); /* NCE */
++    bool interrupt = false;
++
++    stw_le_p(t + 0x1c, csr);
++    if (s->active || (cr & EDMA_HALT)) {
++        return;
++    }
++    if (cr & BIT(7)) { /* EMLM */
++        if (count & (BIT(31) | BIT(30))) {
++            goto failed;
++        }
++        count &= MAKE_64BIT_MASK(0, 30);
++    }
++    if (!ssize || !dsize || !count || count > 8 * MiB ||
++        (count % beat) || ((src | soff) & (ssize - 1)) ||
++        ((dst | doff) & (dsize - 1)) ||
++        !citer || !biter || ((citer | biter) & BIT(15)) ||
++        (csr & (TCD_ESG | TCD_LINK))) {
++        goto failed;
++    }
++
++    s->active = true;
++    for (uint32_t done = 0; done < count; done += beat) {
++        uint8_t data[32];
++
++        for (unsigned int i = 0; i < beat; i += ssize) {
++            if (dma_memory_read(&address_space_memory, src, data + i, ssize,
++                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                error = BIT(1); /* SBE */
++                goto failed;
++            }
++            src = smask ? (src & ~smask) | ((src + soff) & smask) : src + soff;
++        }
++        for (unsigned int i = 0; i < beat; i += dsize) {
++            if (dma_memory_write(&address_space_memory, dst, data + i, dsize,
++                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                error = BIT(0); /* DBE */
++                goto failed;
++            }
++            dst = dmask ? (dst & ~dmask) | ((dst + doff) & dmask) : dst + doff;
++        }
++    }
++    s->active = false;
++
++    citer--;
++    if (!citer) {
++        src += ldl_le_p(t + 0x0c);
++        dst += ldl_le_p(t + 0x18);
++        citer = biter;
++        csr |= TCD_DONE;
++        if (csr & TCD_DREQ) {
++            stl_le_p(&s->regs[EDMA_ERQ],
++                     ldl_le_p(&s->regs[EDMA_ERQ]) & ~BIT(ch));
++        }
++        interrupt = csr & TCD_INTMAJOR;
++    } else if (citer == (biter >> 1)) {
++        interrupt = csr & TCD_INTHALF;
++    }
++
++    stl_le_p(t, src);
++    stl_le_p(t + 0x10, dst);
++    stw_le_p(t + 0x16, citer);
++    stw_le_p(t + 0x1c, csr);
++    if (interrupt) {
++        stl_le_p(&s->regs[EDMA_INT], ldl_le_p(&s->regs[EDMA_INT]) | BIT(ch));
++    }
++    rt1061_edma_irqs(s);
++    return;
++
++failed:
++    s->active = false;
++    stl_le_p(&s->regs[EDMA_ES], BIT(31) | (ch << 8) | error);
++    stl_le_p(&s->regs[EDMA_ERR], ldl_le_p(&s->regs[EDMA_ERR]) | BIT(ch));
++    if (cr & BIT(4)) { /* Halt On Error */
++        stl_le_p(&s->regs[EDMA_CR], cr | EDMA_HALT);
++    }
++    rt1061_edma_irqs(s);
++}
++
++static uint32_t rt1061_edma_requests(Rt1061Edma *s)
++{
++    uint32_t requests = 0;
++
++    for (unsigned int ch = 0; ch < EDMA_CHANNELS; ch++) {
++        uint32_t config = s->mux[ch];
++        unsigned int source = extract32(config, 0, 7);
++
++        if ((config & (DMAMUX_ENABLE | DMAMUX_TRIGGER)) == DMAMUX_ENABLE &&
++            ((config & DMAMUX_ALWAYS) || s->requests[source])) {
++            requests |= BIT(ch);
++        }
++    }
++    return requests;
++}
++
++static uint32_t rt1061_edma_pending(Rt1061Edma *s)
++{
++    if (ldl_le_p(&s->regs[EDMA_CR]) & EDMA_HALT) {
++        return 0;
++    }
++    return rt1061_edma_requests(s) & ldl_le_p(&s->regs[EDMA_ERQ]) &
++           ~ldl_le_p(&s->regs[EDMA_ERR]);
++}
++
++static void rt1061_edma_schedule(Rt1061Edma *s)
++{
++    if (!s->active && rt1061_edma_pending(s)) {
++        qemu_bh_schedule(s->request_bh);
++    }
++}
++
++static void rt1061_edma_run_requests(void *opaque)
++{
++    Rt1061Edma *s = opaque;
++
++    /* Give the CPU and main loop time between bursts of minor loops. */
++    for (unsigned int i = 0; i < 128; i++) {
++        uint32_t pending = rt1061_edma_pending(s);
++
++        if (!pending) {
++            return;
++        }
++        rt1061_edma_transfer(s, ctz32(pending));
++    }
++    rt1061_edma_schedule(s);
++}
++
++static void rt1061_edma_set_request(void *opaque, int source, int level)
++{
++    Rt1061Edma *s = opaque;
++
++    s->requests[source] = level != 0;
++    rt1061_edma_schedule(s);
++}
++
++static uint64_t rt1061_dmamux_read(void *opaque, hwaddr offset,
++                                  unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    return s->mux[offset / 4];
++}
++
++static void rt1061_dmamux_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    s->mux[offset / 4] = value;
++    rt1061_edma_schedule(s);
++}
++
++static const MemoryRegionOps rt1061_dmamux_ops = {
++    .read = rt1061_dmamux_read,
++    .write = rt1061_dmamux_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t rt1061_edma_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    if (offset >= EDMA_TCD_BASE &&
++        offset + size <= EDMA_TCD_BASE + sizeof(s->tcd)) {
++        return ldn_le_p((uint8_t *)s->tcd + offset - EDMA_TCD_BASE, size);
++    }
++    if (offset == EDMA_HRS) {
++        return rt1061_edma_requests(s);
++    }
++    if (offset + size <= sizeof(s->regs)) {
++        return ldn_le_p(s->regs + offset, size);
++    }
++    return 0;
++}
++
++static void rt1061_edma_command(Rt1061Edma *s, hwaddr offset, unsigned int val)
++{
++    static const hwaddr targets[] = { EDMA_EEI, EDMA_EEI, EDMA_ERQ, EDMA_ERQ };
++    unsigned int ch = extract32(val, 0, 5);
++    bool all = val & BIT(6);
++    uint32_t mask = all ? UINT32_MAX : BIT(ch);
++
++    if (val & BIT(7)) {
++        return;
++    }
++
++    if (offset < EDMA_CDNE) {
++        uint8_t *reg = s->regs + targets[offset - EDMA_CEEI];
++        uint32_t old = ldl_le_p(reg);
++
++        stl_le_p(reg, offset & 1 ? old | mask : old & ~mask);
++    } else if (offset <= EDMA_SSRT) {
++        for (unsigned int i = 0; i < EDMA_CHANNELS; i++) {
++            if (!(mask & BIT(i))) {
++                continue;
++            }
++            if (offset == EDMA_SSRT) {
++                rt1061_edma_transfer(s, i);
++            } else {
++                uint8_t *csr = s->tcd[i] + 0x1c;
++
++                stw_le_p(csr, lduw_le_p(csr) & ~TCD_DONE);
++            }
++        }
++    } else {
++        uint8_t *reg = &s->regs[offset == EDMA_CERR ? EDMA_ERR : EDMA_INT];
++
++        stl_le_p(reg, ldl_le_p(reg) & ~mask);
++        if (offset == EDMA_CERR && !ldl_le_p(reg)) {
++            stl_le_p(&s->regs[EDMA_ES], 0);
++        }
++    }
++    rt1061_edma_irqs(s);
++}
++
++static void rt1061_edma_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned int size)
++{
++    Rt1061Edma *s = opaque;
++
++    if (s->active) {
++        return;
++    }
++    if (offset >= EDMA_TCD_BASE &&
++        offset + size <= EDMA_TCD_BASE + sizeof(s->tcd)) {
++        unsigned int index = offset - EDMA_TCD_BASE;
++        unsigned int ch = index / EDMA_TCD_SIZE;
++
++        stn_le_p((uint8_t *)s->tcd + index, size, value);
++        if (index % EDMA_TCD_SIZE == 0x1c && (value & TCD_START)) {
++            rt1061_edma_transfer(s, ch);
++        }
++        return;
++    }
++    if (offset >= EDMA_CEEI && offset <= EDMA_CINT) {
++        for (unsigned int i = 0; i < size; i++) {
++            rt1061_edma_command(s, offset + i, value >> (8 * i));
++        }
++    } else if (offset == EDMA_INT || offset == EDMA_ERR) {
++        stl_le_p(s->regs + offset, ldl_le_p(s->regs + offset) & ~value);
++    } else if (offset == EDMA_CR || offset == EDMA_ERQ || offset == EDMA_EEI ||
++               offset == EDMA_EARS ||
++               (offset >= EDMA_PRI && offset + size <= sizeof(s->regs))) {
++        stn_le_p(s->regs + offset, size, value);
++    }
++    rt1061_edma_irqs(s);
++    rt1061_edma_schedule(s);
++}
++
++static const MemoryRegionOps rt1061_edma_ops = {
++    .read = rt1061_edma_read,
++    .write = rt1061_edma_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void rt1061_edma_reset(DeviceState *dev)
++{
++    Rt1061Edma *s = RT1061_EDMA(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->tcd, 0, sizeof(s->tcd));
++    memset(s->mux, 0, sizeof(s->mux));
++    qemu_bh_cancel(s->request_bh);
++    for (int i = 0; i < EDMA_CHANNELS; i++) {
++        s->regs[EDMA_PRI + (i ^ 3)] = (i & 15) | ((i >> 4) << 4);
++    }
++    s->active = false;
++    rt1061_edma_irqs(s);
++}
++
++static void rt1061_edma_init(Object *obj)
++{
++    Rt1061Edma *s = RT1061_EDMA(obj);
++    SysBusDevice *dev = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->mmio, obj, &rt1061_edma_ops, s, "rt1061-edma",
++                          EDMA_TCD_BASE + sizeof(s->tcd));
++    sysbus_init_mmio(dev, &s->mmio);
++    memory_region_init_io(&s->mux_mmio, obj, &rt1061_dmamux_ops, s,
++                          "rt1061-dmamux", sizeof(s->mux));
++    sysbus_init_mmio(dev, &s->mux_mmio);
++    qdev_init_gpio_in_named(DEVICE(obj), rt1061_edma_set_request, "request",
++                            DMAMUX_SOURCES);
++    s->request_bh = qemu_bh_new(rt1061_edma_run_requests, s);
++    for (int i = 0; i < ARRAY_SIZE(s->irq); i++) {
++        sysbus_init_irq(dev, &s->irq[i]);
++    }
++}
++
++static void rt1061_edma_finalize(Object *obj)
++{
++    Rt1061Edma *s = RT1061_EDMA(obj);
++
++    qemu_bh_delete(s->request_bh);
++}
++
++static void rt1061_edma_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "i.MX RT1061 eDMA";
++    device_class_set_legacy_reset(dc, rt1061_edma_reset);
++}
++
++static const TypeInfo rt1061_edma_info = {
++    .name = TYPE_RT1061_EDMA,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Rt1061Edma),
++    .instance_init = rt1061_edma_init,
++    .instance_finalize = rt1061_edma_finalize,
++    .class_init = rt1061_edma_class_init,
++};
++
++static void rt1061_edma_register(void)
++{
++    type_register_static(&rt1061_edma_info);
++}
++
++type_init(rt1061_edma_register)
+-- 
+2.54.0 (Apple Git-157)
+

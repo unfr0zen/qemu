@@ -24,8 +24,8 @@ Guest login `root` / `nest`. Quit: Ctrl-A X (Ctrl-] with `--ui`). Full option li
 CI checks (`.circleci/config.yml`), reproducible locally:
 
 ```sh
-# patches: numbered 0001..N without gaps, apply one at a time, checkpatch-clean (new/edited patches only)
-perl qemu-src/scripts/checkpatch.pl --no-signoff -q patches/NNNN-*.patch
+# patches: numbered 0001..N without gaps per directory, apply one at a time, checkpatch-clean (new/edited patches only)
+perl qemu-src/scripts/checkpatch.pl --no-signoff -q patches/DIR/NNNN-*.patch
 # QEMU's ARM qtests (qom-test and test-hmp instantiate diamond3 and j49)
 cd qemu-src/build && ./pyvenv/bin/meson test --suite qtest-arm --no-rebuild --print-errorlogs
 cd qemu-src/build && ./pyvenv/bin/meson test --suite qtest-arm --no-rebuild qtest-arm/qom-test   # one test
@@ -39,7 +39,7 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 
 ## Architecture
 
-**The machines are a patch series, not a fork.** `patches/*.patch` (on QEMU v11.0.0, `98b060d`) are the source of truth; `qemu-src/` is a gitignored clone. `setup.sh` applies them one at a time with `git apply` (a later patch may touch a file an earlier one creates) and skips applying if `qemu-src/hw/arm/flintstone.c` exists. To change a model: work in `qemu-src/`, commit, and regenerate the series with `git format-patch 98b060d..HEAD -o ../patches/` (docs/qemu.md, "Developing the machine"). Recent history adds fixes as new patches at the end of the stack rather than editing old ones; subjects use QEMU's prefixes (`hw/arm: ...`, `hw/net: bcm43341: ...`). Patch-to-model maps: docs/qemu.md "Hardware model" (diamond3), docs/qemu-j49.md "Hardware model" (j49).
+**The machines are a patch series, not a fork.** `patches/` (on QEMU v11.0.0, `98b060d`) is the source of truth; `qemu-src/` is a gitignored clone. `patches/common/` holds the models more than one board uses (and generic QEMU changes); `patches/{diamond3,j49,mimxrt1061,onyx}/` the rest of each board. One patch per device model, numbered 0001..N per directory; `setup.sh` applies `patches/*/*.patch` in name order, one at a time with `git apply` (a later patch may touch a file an earlier one creates), and skips applying if `qemu-src/hw/arm/flintstone.c` exists. **Never pile a fix on top: revise the patch that introduced the model** (git am the series into `qemu-src/`, `--fixup` + `rebase --autosquash --update-refs`, regenerate each directory; docs/qemu.md, "Developing the machine"). Only a new device model gets a new patch, in its board's directory, or in `common/` if another board uses it. Subjects use QEMU's prefixes (`hw/arm: ...`, `hw/net: ...`). Patch-to-model maps: docs/qemu.md "Hardware model" (diamond3), docs/qemu-j49.md "Hardware model" (j49).
 
 - diamond3: i.MX6SX SoC container + `diamond3` machine, GPMI NAND/BCH, a boot-ROM stub that loads U-Boot from NAND (applies the IVT's DCD), LCDIF, Vivante GC400T GPU (software 3D pipeline), BCM43341 SDIO Wi-Fi, vf610 ADC magwheel, PWM piezo, EM357 Thread radio SPI.
 - j49: OMAP3 peripherals (INTC, GP timers, PRCM, GPMC+BCH4 NAND, TPS65921, UART, I2C, GPIO, WDT, MMCHS, McSPI, SDMA, DSS with its RFBI) + `j49` machine with either Display-2.11 panel (`lcd-panel`: Tianma or Renesas R61529A1), WL1271 Wi-Fi, ADBS-A320 ring sensor.

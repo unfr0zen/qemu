@@ -1,0 +1,94 @@
+From 180665ba8eef2da9d13696935bfba1afa78ee61b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 1/5] hw/misc: imx6ul_ccm: stable analog bandgap and LCDIF
+ clock reset
+
+Report a stable analog bandgap, reset LCDIF1_CLK_SEL to a valid parent,
+and the clock state the onyx boot path reads.
+---
+ hw/misc/imx6ul_ccm.c | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/imx6ul_ccm.c b/hw/misc/imx6ul_ccm.c
+index c4f6e37..c211417 100644
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -54,6 +54,7 @@ static const uint32_t ccm_mask[CCM_MAX] = {
+ };
+ 
+ static const uint32_t analog_mask[CCM_ANALOG_MAX] = {
++    [TEMPMON_TEMPSENSE0] = 0x000fff00, /* Read-only temperature count. */
+     [CCM_ANALOG_PLL_ARM] = 0xfff60f80,
+     [CCM_ANALOG_PLL_USB1] = 0xfffe0fbc,
+     [CCM_ANALOG_PLL_USB2] = 0xfffe0fbc,
+@@ -553,7 +554,8 @@ static void imx6ul_ccm_reset(DeviceState *dev)
+     s->ccm[CCM_CS2CDR] = 0x000336C1;
+     s->ccm[CCM_CDCDR] = 0x33F71F92;
+     s->ccm[CCM_CHSCCDR] = 0x000248A4;
+-    s->ccm[CCM_CSCDR2] = 0x00029B48;
++    /* LCDIF1_CLK_SEL (bits 11:9) is 0: the 6UL mux has five parents. */
++    s->ccm[CCM_CSCDR2] = 0x00029148;
+     s->ccm[CCM_CSCDR3] = 0x00014841;
+     s->ccm[CCM_CDHIPR] = 0x00000000;
+     s->ccm[CCM_CTOR] = 0x00000000;
+@@ -592,7 +594,8 @@ static void imx6ul_ccm_reset(DeviceState *dev)
+     s->analog[PMU_REG_3P0] = 0x00000F74;
+     s->analog[PMU_REG_2P5] = 0x00001073;
+     s->analog[PMU_REG_CORE] = 0x00482012;
+-    s->analog[PMU_MISC0] = 0x04000000;
++    /* The analog bandgap is stable; no startup delay is modelled. */
++    s->analog[PMU_MISC0] = 0x04000080;
+     s->analog[PMU_MISC1] = 0x00000000;
+     s->analog[PMU_MISC2] = 0x00272727;
+     s->analog[PMU_LOWPWR_CTRL] = 0x00004009;
+@@ -779,6 +782,9 @@ static void imx6ul_analog_write(void *opaque, hwaddr offset, uint64_t value,
+     case USB_ANALOG_USB2_VBUS_DETECT_SET:
+     case USB_ANALOG_USB2_CHRG_DETECT_SET:
+     case USB_ANALOG_USB2_MISC_SET:
++    case TEMPMON_TEMPSENSE0_SET:
++    case TEMPMON_TEMPSENSE1_SET:
++    case TEMPMON_TEMPSENSE2_SET:
+         /*
+          * All REG_NAME_SET register access are in fact targeting
+          * the REG_NAME register. So we change the value of the
+@@ -804,6 +810,9 @@ static void imx6ul_analog_write(void *opaque, hwaddr offset, uint64_t value,
+     case USB_ANALOG_USB2_VBUS_DETECT_CLR:
+     case USB_ANALOG_USB2_CHRG_DETECT_CLR:
+     case USB_ANALOG_USB2_MISC_CLR:
++    case TEMPMON_TEMPSENSE0_CLR:
++    case TEMPMON_TEMPSENSE1_CLR:
++    case TEMPMON_TEMPSENSE2_CLR:
+         /*
+          * All REG_NAME_CLR register access are in fact targeting
+          * the REG_NAME register. So we change the value of the
+@@ -829,6 +838,9 @@ static void imx6ul_analog_write(void *opaque, hwaddr offset, uint64_t value,
+     case USB_ANALOG_USB2_VBUS_DETECT_TOG:
+     case USB_ANALOG_USB2_CHRG_DETECT_TOG:
+     case USB_ANALOG_USB2_MISC_TOG:
++    case TEMPMON_TEMPSENSE0_TOG:
++    case TEMPMON_TEMPSENSE1_TOG:
++    case TEMPMON_TEMPSENSE2_TOG:
+         /*
+          * All REG_NAME_TOG register access are in fact targeting
+          * the REG_NAME register. So we change the value of the
+@@ -841,6 +853,16 @@ static void imx6ul_analog_write(void *opaque, hwaddr offset, uint64_t value,
+                            (value & ~analog_mask[index]);
+         break;
+     }
++    if ((index == TEMPMON_TEMPSENSE0 ||
++         index == TEMPMON_TEMPSENSE0_SET ||
++         index == TEMPMON_TEMPSENSE0_TOG) &&
++        (value & BIT(1)) &&
++        (s->analog[TEMPMON_TEMPSENSE0] & 3) == 2) {
++        /* Complete immediately with a fixed synthetic sensor count. */
++        s->analog[TEMPMON_TEMPSENSE0] =
++            (s->analog[TEMPMON_TEMPSENSE0] & ~0x000fff00) |
++            (1460 << 8) | BIT(2);
++    }
+ }
+ 
+ static const struct MemoryRegionOps imx6ul_ccm_ops = {
+-- 
+2.54.0 (Apple Git-157)
+

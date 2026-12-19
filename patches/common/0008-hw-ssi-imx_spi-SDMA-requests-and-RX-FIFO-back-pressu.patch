@@ -1,0 +1,106 @@
+From 7dc83af57595171b1fb172c96ae13d8b6b256963 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 08/21] hw/ssi: imx_spi: SDMA requests and RX FIFO
+ back-pressure
+
+ECSPI DMA requests for the SDMA scripts, and the exchange holds while
+the RX FIFO is full instead of dropping words.
+---
+ hw/ssi/imx_spi.c         | 29 +++++++++++++++++++++++++++++
+ include/hw/ssi/imx_spi.h |  4 ++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/hw/ssi/imx_spi.c b/hw/ssi/imx_spi.c
+index 8e014b7..ccc160c 100644
+--- a/hw/ssi/imx_spi.c
++++ b/hw/ssi/imx_spi.c
+@@ -88,6 +88,7 @@ static void imx_spi_rxfifo_reset(IMXSPIState *s)
+ 
+ static void imx_spi_update_irq(IMXSPIState *s)
+ {
++    uint32_t dma = s->regs[ECSPI_DMAREG];
+     int level;
+ 
+     if (fifo32_is_empty(&s->rx_fifo)) {
+@@ -118,6 +119,18 @@ static void imx_spi_update_irq(IMXSPIState *s)
+ 
+     qemu_set_irq(s->irq, level);
+ 
++    /*
++     * DMA requests: TX while the TX FIFO holds no more than TX_THRESHOLD
++     * words. RX while the RX FIFO holds any: the DMA moves single words,
++     * so the threshold, which only paces the hardware's bursts, and the
++     * RX tail request (RXTDEN) need no separate model.
++     */
++    qemu_set_irq(s->dma_tx_req, (dma & ECSPI_DMAREG_TEDEN) &&
++                 fifo32_num_used(&s->tx_fifo) <=
++                 EXTRACT(dma, ECSPI_DMAREG_TX_THRESHOLD));
++    qemu_set_irq(s->dma_rx_req, (dma & ECSPI_DMAREG_RXDEN) &&
++                 !fifo32_is_empty(&s->rx_fifo));
++
+     DPRINTF("IRQ level is %d\n", level);
+ }
+ 
+@@ -170,6 +183,15 @@ static void imx_spi_flush_txfifo(IMXSPIState *s)
+     while (!fifo32_is_empty(&s->tx_fifo)) {
+         int tx_burst = 0;
+ 
++        /*
++         * The bus clock paces the exchange: with the RX FIFO full the
++         * next word waits until RXDATA is read, as a DMA reading RX
++         * behind the one feeding TX always catches up in hardware.
++         */
++        if (fifo32_is_full(&s->rx_fifo)) {
++            return;
++        }
++
+         if (s->burst_length <= 0) {
+             s->burst_length = imx_spi_burst_length(s);
+ 
+@@ -300,6 +322,11 @@ static uint64_t imx_spi_read(void *opaque, hwaddr offset, unsigned size)
+             } else {
+                 /* read from the RX FIFO */
+                 value = fifo32_pop(&s->rx_fifo);
++                if (imx_spi_channel_is_master(s) &&
++                    (s->regs[ECSPI_CONREG] &
++                     (ECSPI_CONREG_SMC | ECSPI_CONREG_XCH))) {
++                    imx_spi_flush_txfifo(s);
++                }
+             }
+             break;
+         case ECSPI_TXDATA:
+@@ -470,6 +497,8 @@ static void imx_spi_realize(DeviceState *dev, Error **errp)
+     for (i = 0; i < ECSPI_NUM_CS; ++i) {
+         sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->cs_lines[i]);
+     }
++    qdev_init_gpio_out_named(dev, &s->dma_rx_req, "dma-rx-req", 1);
++    qdev_init_gpio_out_named(dev, &s->dma_tx_req, "dma-tx-req", 1);
+ 
+     fifo32_create(&s->tx_fifo, ECSPI_FIFO_SIZE);
+     fifo32_create(&s->rx_fifo, ECSPI_FIFO_SIZE);
+diff --git a/include/hw/ssi/imx_spi.h b/include/hw/ssi/imx_spi.h
+index 9a95127..3eb99ab 100644
+--- a/include/hw/ssi/imx_spi.h
++++ b/include/hw/ssi/imx_spi.h
+@@ -62,6 +62,8 @@
+ #define ECSPI_DMAREG_RXTDEN (1 << 31)
+ #define ECSPI_DMAREG_RXDEN (1 << 23)
+ #define ECSPI_DMAREG_TEDEN (1 << 7)
++#define ECSPI_DMAREG_TX_THRESHOLD_SHIFT 0
++#define ECSPI_DMAREG_TX_THRESHOLD_LENGTH 6
+ #define ECSPI_DMAREG_RX_THRESHOLD_SHIFT 16
+ #define ECSPI_DMAREG_RX_THRESHOLD_LENGTH 6
+ 
+@@ -93,6 +95,8 @@ struct IMXSPIState {
+     qemu_irq irq;
+ 
+     qemu_irq cs_lines[ECSPI_NUM_CS];
++    qemu_irq dma_rx_req;
++    qemu_irq dma_tx_req;
+ 
+     SSIBus *bus;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

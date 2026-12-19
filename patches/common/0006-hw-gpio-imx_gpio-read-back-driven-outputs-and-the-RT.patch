@@ -1,0 +1,108 @@
+From 88874a1a9c873157dd083fde6ea82012aefbbc7e Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 06/21] hw/gpio: imx_gpio: read back driven outputs and the
+ RT1061 banks
+
+PSR reads back the level of pins driven as outputs. For the RT1061,
+optional DR set/clear/toggle aliases (has-dr-aliases) and input levels
+at reset (reset-inputs).
+---
+ hw/gpio/imx_gpio.c         | 31 ++++++++++++++++++++++++++++---
+ include/hw/gpio/imx_gpio.h |  2 ++
+ 2 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/hw/gpio/imx_gpio.c b/hw/gpio/imx_gpio.c
+index 5abf208..b0644c1 100644
+--- a/hw/gpio/imx_gpio.c
++++ b/hw/gpio/imx_gpio.c
+@@ -35,6 +35,10 @@ typedef enum IMXGPIOLevel {
+     IMX_GPIO_LEVEL_HIGH = 1,
+ } IMXGPIOLevel;
+ 
++#define DR_SET_ADDR 0x84
++#define DR_CLEAR_ADDR 0x88
++#define DR_TOGGLE_ADDR 0x8c
++
+ static const char *imx_gpio_reg_name(uint32_t reg)
+ {
+     switch (reg) {
+@@ -160,7 +164,11 @@ static uint64_t imx_gpio_read(void *opaque, hwaddr offset, unsigned size)
+         break;
+ 
+     case PSR_ADDR:
+-        reg_value = s->psr & ~s->gdir;
++        /*
++         * The pad's level: a GPIO pad keeps its input path, so an output
++         * reads back what DR drives (Linux's gpio-mxc reads outputs here).
++         */
++        reg_value = (s->dr & s->gdir) | (s->psr & ~s->gdir);
+         break;
+ 
+     case ICR1_ADDR:
+@@ -210,6 +218,18 @@ static void imx_gpio_write(void *opaque, hwaddr offset, uint64_t value,
+                          value);
+ 
+     switch (offset) {
++    case DR_SET_ADDR:
++        s->dr |= value;
++        imx_gpio_set_all_output_lines(s);
++        break;
++    case DR_CLEAR_ADDR:
++        s->dr &= ~value;
++        imx_gpio_set_all_output_lines(s);
++        break;
++    case DR_TOGGLE_ADDR:
++        s->dr ^= value;
++        imx_gpio_set_all_output_lines(s);
++        break;
+     case DR_ADDR:
+         s->dr = value;
+         imx_gpio_set_all_output_lines(s);
+@@ -285,6 +305,8 @@ static const VMStateDescription vmstate_imx_gpio = {
+ };
+ 
+ static const Property imx_gpio_properties[] = {
++    DEFINE_PROP_BOOL("has-dr-aliases", IMXGPIOState, has_dr_aliases, false),
++    DEFINE_PROP_UINT32("reset-inputs", IMXGPIOState, reset_inputs, 0),
+     DEFINE_PROP_BOOL("has-edge-sel", IMXGPIOState, has_edge_sel, true),
+     DEFINE_PROP_BOOL("has-upper-pin-irq", IMXGPIOState, has_upper_pin_irq,
+                      false),
+@@ -296,7 +318,7 @@ static void imx_gpio_reset(DeviceState *dev)
+ 
+     s->dr       = 0;
+     s->gdir     = 0;
+-    s->psr      = 0;
++    s->psr      = s->reset_inputs;
+     s->icr      = 0;
+     s->imr      = 0;
+     s->isr      = 0;
+@@ -310,8 +332,11 @@ static void imx_gpio_realize(DeviceState *dev, Error **errp)
+ {
+     IMXGPIOState *s = IMX_GPIO(dev);
+ 
++    unsigned int size = s->has_dr_aliases ? DR_TOGGLE_ADDR + 4 :
++                        IMX_GPIO_MEM_SIZE;
++
+     memory_region_init_io(&s->iomem, OBJECT(s), &imx_gpio_ops, s,
+-                          TYPE_IMX_GPIO, IMX_GPIO_MEM_SIZE);
++                          TYPE_IMX_GPIO, size);
+ 
+     qdev_init_gpio_in(DEVICE(s), imx_gpio_set, IMX_GPIO_PIN_COUNT);
+     qdev_init_gpio_out(DEVICE(s), s->output, IMX_GPIO_PIN_COUNT);
+diff --git a/include/hw/gpio/imx_gpio.h b/include/hw/gpio/imx_gpio.h
+index ae2afb3..ad86796 100644
+--- a/include/hw/gpio/imx_gpio.h
++++ b/include/hw/gpio/imx_gpio.h
+@@ -56,6 +56,8 @@ struct IMXGPIOState {
+     bool has_edge_sel;
+     uint32_t edge_sel;
+     bool has_upper_pin_irq;
++    bool has_dr_aliases;
++    uint32_t reset_inputs;
+ 
+     qemu_irq irq[2];
+     qemu_irq output[IMX_GPIO_PIN_COUNT];
+-- 
+2.54.0 (Apple Git-157)
+

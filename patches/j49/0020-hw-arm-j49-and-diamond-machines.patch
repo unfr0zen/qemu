@@ -1,0 +1,888 @@
+From 678e5e8a4d63778dda108b8613086641339f114c Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 20/20] hw/arm: j49 and diamond machines
+
+The Nest Learning Thermostat gen 2 ('j49') and gen 1 ('diamond'),
+booting from NAND: board companion lines, either Display-2.11 panel
+chosen by LCD_ID, backplate detect, USB, nSSEL routed by the
+mcspi2_cs0 pad's mux, and start without a NAND under qtest.
+---
+ hw/arm/Kconfig             |   8 +
+ hw/arm/j49.c               | 520 +++++++++++++++++++++++++++++++++++++
+ hw/arm/j49_board.c         | 266 +++++++++++++++++++
+ hw/arm/meson.build         |   1 +
+ include/hw/arm/j49_board.h |  30 +++
+ 5 files changed, 825 insertions(+)
+ create mode 100644 hw/arm/j49.c
+ create mode 100644 hw/arm/j49_board.c
+ create mode 100644 include/hw/arm/j49_board.h
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 301fb43..2274991 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -211,6 +211,14 @@ config FLINTSTONE
+     select LM3695
+     select EM35X_NCP
+ 
++config J49
++    bool
++    default y
++    depends on TCG && ARM
++    select OMAP3630
++    select WL1271
++    select EM35X_NCP
++
+ config STELLARIS
+     bool
+     default y
+diff --git a/hw/arm/j49.c b/hw/arm/j49.c
+new file mode 100644
+index 0000000..a336770
+--- /dev/null
++++ b/hw/arm/j49.c
+@@ -0,0 +1,520 @@
++/*
++ * Nest Learning Thermostat gen 1 (Diamond) and gen 2 (j49) machines
++ *
++ * An AM3703 (OMAP3630 family) with 64 MiB of mobile DDR, a 256 MiB Micron
++ * MT29F2G16 x16 NAND on GPMC chip select 0 and a TPS65921 on I2C1. The
++ * goal is to boot the unit's own firmware unmodified from its NAND: the
++ * GP-image x-loader, U-Boot 2012.10, the 2.6.37 kernel and its JFFS2 root.
++ *
++ * The NAND drive (-drive if=none,id=nand,format=raw,file=...) is the raw
++ * image: 2112-byte pages, data then OOB.
++ *
++ * Boot ROM: as the AM3703's ROM does for a GP device booting from NAND, the
++ * machine reads the image at block 0 - a little-endian size and load
++ * address, then the code - from the pages' data areas into SRAM, and starts
++ * the CPU in the ROM, which launches it.
++
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/arm/omap3630.h"
++#include "hw/arm/j49_board.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/core/cpu.h"
++#include "hw/core/irq.h"
++#include "hw/core/split-irq.h"
++#include "hw/display/r61529a1.h"
++#include "hw/misc/em35x_ncp.h"
++#include "hw/misc/tps65921.h"
++#include "hw/net/wl1271.h"
++#include "hw/sd/sd.h"
++#include "net/net.h"
++#include "system/address-spaces.h"
++#include "system/block-backend.h"
++#include "system/blockdev.h"
++#include "system/reset.h"
++#include "system/system.h"
++#include "system/qtest.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/visitor.h"
++
++#define J49_RAM_SIZE        (64 * MiB)
++
++/*
++ * The j49 machine's options: lcd-panel, the panel a Display-2.11 or later
++ * board carries. Its kernel reads LCD_ID (GPIO 105) once at boot to choose
++ * the driver (board-diamond.c display_2_11_display_init): high for the
++ * Tianma TM025ZDZ01 on its Samsung s6d05a1 controller, the panel of every
++ * earlier board, which never reads the line; low for the Renesas R61529A1.
++ */
++#define TYPE_J49_MACHINE MACHINE_TYPE_NAME("j49")
++OBJECT_DECLARE_SIMPLE_TYPE(J49MachineState, J49_MACHINE)
++
++struct J49MachineState {
++    MachineState parent_obj;
++    char *lcd_panel;
++};
++
++#define J49_GPIO_LCD_ID_BANK    3   /* GPIO 105: bank 4, line 9 */
++#define J49_GPIO_LCD_ID_LINE    9
++/* The battery reaches ADCIN0 through a divide-by-three (Nest's
++ * nlReadBatteryLevel: volts = 3 * mV / 1000). A charged cell. */
++#define J49_BATTERY_MV      3900
++
++/*
++ * The ring, as the page turns it: /machine/wheel-position counts detents
++ * (as on the flintstone; the page has 24 to the turn), and the ring has
++ * none of its own. The sensor reads the ring's inner edge at the coarse
++ * resolution adbs-a330 sets (OFN_RESOLUTION RES=1, nominally 250 cpi):
++ * about 2400 counts to the turn, so J49_RING_COUNTS a detent. Positive
++ * counts move nlclient's selection counterclockwise, so a clockwise turn
++ * (the position going up) feeds negative ones. The counts go in as a hand
++ * turns a ring, a few at each of the driver's 60 Hz reports, not all at
++ * once: nlclient integrates the stream, and takes one large report as a
++ * flick.
++ */
++#define J49_RING_COUNTS     100
++#define J49_RING_SLEW       34              /* counts per 1/60 s */
++
++struct J49Wheel {
++    int64_t position;
++    Object *ring;
++    int direction;
++    int64_t owed;                   /* counts still to turn */
++    QEMUTimer *slew;
++};
++
++static void j49_wheel_slew(void *opaque)
++{
++    struct J49Wheel *w = opaque;
++    int64_t step = MAX(MIN(w->owed, J49_RING_SLEW), -J49_RING_SLEW);
++
++    if (!step) {
++        return;
++    }
++    object_property_set_int(w->ring, "motion", step, &error_abort);
++    w->owed -= step;
++    timer_mod(w->slew, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                       NANOSECONDS_PER_SECOND / 60);
++}
++
++static void j49_get_wheel(Object *obj, Visitor *v, const char *name,
++                          void *opaque, Error **errp)
++{
++    struct J49Wheel *w = opaque;
++
++    visit_type_int64(v, name, &w->position, errp);
++}
++
++static void j49_set_wheel(Object *obj, Visitor *v, const char *name,
++                          void *opaque, Error **errp)
++{
++    struct J49Wheel *w = opaque;
++    int64_t position;
++
++    if (!visit_type_int64(v, name, &position, errp)) {
++        return;
++    }
++    w->owed += (position - w->position) * J49_RING_COUNTS * w->direction;
++    w->position = position;
++    if (!timer_pending(w->slew)) {
++        j49_wheel_slew(w);
++    }
++}
++
++struct J49RomBoot {
++    Omap3630State *soc;
++    BlockBackend *blk;
++    const char *machine;
++};
++
++/* Read `len` data bytes from the NAND's data areas, from data offset `off`. */
++static bool j49_nand_read_data(BlockBackend *blk, uint64_t off, uint8_t *buf,
++                               uint32_t len)
++{
++    while (len) {
++        uint64_t page = off / OMAP3_NAND_PAGE, col = off % OMAP3_NAND_PAGE;
++        uint32_t n = MIN(len, OMAP3_NAND_PAGE - col);
++
++        if (blk_pread(blk, page * OMAP3_NAND_PAGE_RAW + col, n, buf, 0) < 0) {
++            return false;
++        }
++        off += n;
++        buf += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void j49_rom_boot(void *opaque)
++{
++    struct J49RomBoot *rom = opaque;
++    uint8_t hdr[8];
++    g_autofree uint8_t *image = NULL;
++    uint32_t size, load;
++
++    /* Nothing else resets the CPU (no arm_load_kernel): a watchdog or
++     * software reboot must not resume with the MMU and caches on. */
++    cpu_reset(first_cpu);
++
++    if (!j49_nand_read_data(rom->blk, 0, hdr, sizeof(hdr))) {
++        error_report("%s: boot ROM could not read the NAND", rom->machine);
++        exit(1);
++    }
++    size = ldl_le_p(hdr);
++    load = ldl_le_p(hdr + 4);
++    if (load < OMAP3630_SRAM_ADDR ||
++        size > OMAP3630_SRAM_ADDR + OMAP3630_SRAM_SIZE - load) {
++        error_report("%s: no GP boot image in NAND block 0 (size 0x%" PRIx32
++                     ", load 0x%" PRIx32 ")", rom->machine, size, load);
++        exit(1);
++    }
++    image = g_malloc(size);
++    if (!j49_nand_read_data(rom->blk, sizeof(hdr), image, size)) {
++        error_report("%s: boot ROM could not read the boot image",
++                     rom->machine);
++        exit(1);
++    }
++    cpu_physical_memory_write(load, image, size);
++    omap3630_rom_set_entry(rom->soc, load);
++    cpu_set_pc(first_cpu, OMAP3630_ROM_ADDR);
++}
++
++/*
++ * The wifi module on MMC2: a WL1271 behind an SDIO card. WLAN_EN is GPIO
++ * 103 (the "vmmc2" fixed regulator), which powers both and is reported to
++ * the board; WLAN_IRQ is GPIO 102, level high (board-diamond.c).
++ * -nic user,model=wl1271 is the network behind the access point.
++ */
++static void j49_init_wifi(Omap3630State *soc, DeviceState *board)
++{
++    DeviceState *card = qdev_new(TYPE_SDIO_CARD);
++    DeviceState *chip = qdev_new(TYPE_WL1271);
++    DeviceState *wlan_en = qdev_new(TYPE_SPLIT_IRQ);
++
++    qemu_configure_nic_device(chip, true, NULL);
++    qdev_realize_and_unref(chip, NULL, &error_fatal);
++
++    /* TI's IDs; the driver takes function 2. */
++    qdev_prop_set_uint8(card, "class", 0);
++    qdev_prop_set_uint16(card, "vendor-id", 0x0097);
++    qdev_prop_set_uint16(card, "device-id", 0x4076);
++    qdev_prop_set_uint16(card, "device-id-f2", 0x4076);
++    /* MMC2 runs at 1.8 V (vmmc2), which the WL1271 takes. */
++    qdev_prop_set_uint32(card, "ocr", 0x00ff8080);
++    object_property_set_link(OBJECT(card), "function-device", OBJECT(chip),
++                             &error_fatal);
++    qdev_realize_and_unref(card,
++                           qdev_get_child_bus(DEVICE(&soc->mmc[1].sdhci),
++                                              "sd-bus"),
++                           &error_fatal);
++
++    qdev_prop_set_uint32(wlan_en, "num-lines", 3);
++    qdev_realize_and_unref(wlan_en, NULL, &error_fatal);
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[3]), 7,
++                          qdev_get_gpio_in(wlan_en, 0));
++    qdev_connect_gpio_out(wlan_en, 0,
++                          qdev_get_gpio_in(board, J49_BOARD_IN_WIFI_ENABLE));
++    qdev_connect_gpio_out(wlan_en, 1,
++                          qdev_get_gpio_in_named(card, "power", 0));
++    qdev_connect_gpio_out(wlan_en, 2,
++                          qdev_get_gpio_in_named(chip, "power", 0));
++
++    qdev_connect_gpio_out_named(chip, "irq", 0,
++                                qdev_get_gpio_in(DEVICE(&soc->gpio[3]), 6));
++}
++
++/*
++ * The pad mcspi2_cs0 (0x480021dc, as the kernel's omap_mux names it): mux
++ * mode 0 is McSPI2's chip select 0, mode 4 GPIO 181, which Nest's zb-loader
++ * and /etc/init.d/ncp, and nestlocal, drive as the radio's chip select: the
++ * McSPI driver releases it after every message, and a transaction takes
++ * several. nSSEL follows the one the pad is muxed to.
++ */
++#define J49_PADCONF_MCSPI2_CS0  0x1dc
++#define J49_PAD_MODE_GPIO       4
++
++struct J49ChipSelect {
++    Omap3630State *soc;
++    qemu_irq nssel;
++    bool mcspi, gpio;           /* each source's level */
++};
++
++static void j49_cs_update(struct J49ChipSelect *cs)
++{
++    uint32_t word = cs->soc->scm.regs[J49_PADCONF_MCSPI2_CS0 / 4];
++    uint16_t pad = extract32(word, (J49_PADCONF_MCSPI2_CS0 & 3) * 8, 16);
++
++    qemu_set_irq(cs->nssel,
++                 (pad & 7) == J49_PAD_MODE_GPIO ? cs->gpio : cs->mcspi);
++}
++
++static void j49_cs_mcspi(void *opaque, int n, int level)
++{
++    struct J49ChipSelect *cs = opaque;
++
++    cs->mcspi = level;
++    j49_cs_update(cs);
++}
++
++static void j49_cs_gpio(void *opaque, int n, int level)
++{
++    struct J49ChipSelect *cs = opaque;
++
++    cs->gpio = level;
++    j49_cs_update(cs);
++}
++
++/*
++ * The EM357 radio (board-diamond.c j49_zigbee_device, spidev2.0): on McSPI2
++ * chip select 0 (or GPIO 181, above), nRESET on GPIO 61 and nHOST_INT into
++ * GPIO 182. The j49 wires no nWAKE. -global em35x-ncp.chardev=... attaches
++ * qemu/ui/em35x.py.
++ */
++static void j49_init_ncp(Omap3630State *soc)
++{
++    DeviceState *ncp = qdev_new(TYPE_EM35X_NCP);
++    struct J49ChipSelect *cs = g_new0(struct J49ChipSelect, 1);
++
++    qdev_realize_and_unref(ncp, qdev_get_child_bus(DEVICE(&soc->mcspi[1]),
++                                                   "spi"),
++                           &error_fatal);
++    cs->soc = soc;
++    cs->mcspi = cs->gpio = true;
++    cs->nssel = qdev_get_gpio_in_named(ncp, EM35X_NCP_NSSEL, 0);
++    qdev_connect_gpio_out(DEVICE(&soc->mcspi[1]), 0,
++                          qemu_allocate_irq(j49_cs_mcspi, cs, 0));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[5]), 21,
++                          qemu_allocate_irq(j49_cs_gpio, cs, 0));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 29,
++                          qdev_get_gpio_in_named(ncp, EM35X_NCP_NRESET, 0));
++    qdev_connect_gpio_out_named(ncp, EM35X_NCP_NHOST_INT, 0,
++                                qdev_get_gpio_in(DEVICE(&soc->gpio[5]), 22));
++}
++
++static void nest_omap_init(MachineState *machine, bool diamond, bool lcd_id)
++{
++    Omap3630State *soc;
++    BlockBackend *nand = blk_by_name("nand");
++    struct J49RomBoot *rom;
++    I2CSlave *pmic, *ring;
++    DeviceState *board;
++    struct J49Wheel *wheel;
++
++    if (machine->ram_size != J49_RAM_SIZE) {
++        error_report("%s: this board has %lu MiB of SDRAM",
++                     diamond ? "diamond" : "j49",
++                     (unsigned long)(J49_RAM_SIZE / MiB));
++        exit(1);
++    }
++    /* qtest builds the machine without a firmware to boot. */
++    if (!nand && !qtest_enabled()) {
++        error_report("%s: the board boots from its NAND: "
++                     "-drive if=none,id=nand,format=raw,file=NAND.raw",
++                     diamond ? "diamond" : "j49");
++        exit(1);
++    }
++
++    soc = OMAP3630(object_new(TYPE_OMAP3630));
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    if (nand) {
++        qdev_prop_set_drive_err(DEVICE(&soc->gpmc), "drive", nand,
++                                &error_fatal);
++    }
++    for (int i = 0; i < OMAP3630_NUM_UART && i < 3; i++) {
++        qdev_prop_set_chr(DEVICE(&soc->uart[i]), "chardev", serial_hd(i));
++    }
++    qdev_realize(DEVICE(soc), NULL, &error_fatal);
++    object_unref(OBJECT(soc));
++
++    memory_region_add_subregion(get_system_memory(), OMAP3630_SDRAM_ADDR,
++                                machine->ram);
++
++    /* The TPS65921 on I2C1, its SYS_NIRQ into the MPU's sys_nirq. */
++    pmic = i2c_slave_new(TYPE_TPS65921, TPS65921_ADDR);
++    object_property_add_child(OBJECT(machine), "pmic", OBJECT(pmic));
++    i2c_slave_realize_and_unref(pmic, soc->i2c[0].bus, &error_fatal);
++    qdev_connect_gpio_out(DEVICE(pmic), 0,
++                          qdev_get_gpio_in(DEVICE(&soc->intc),
++                                           OMAP3630_IRQ_SYS_NIRQ));
++    object_property_set_uint(OBJECT(pmic), "adcin0-mv", J49_BATTERY_MV / 3,
++                             &error_fatal);
++
++    qdev_connect_gpio_out_named(soc->musb, "vbus", 0,
++                                qdev_get_gpio_in_named(DEVICE(pmic),
++                                                       "usb-vbus", 0));
++    object_property_add_alias(OBJECT(machine), "usb-connected",
++                              OBJECT(soc->musb),
++                              "cable-connected");
++    object_property_add_alias(OBJECT(machine), "usb-vbus", OBJECT(soc->musb),
++                              "vbus");
++
++    /* Diamond drives its backlight with PWM; j49 has an I2C LM3530. */
++    if (!diamond) {
++        i2c_slave_create_simple(soc->i2c[2].bus, "lm3530", 0x36);
++    }
++
++    /*
++     * The ring: an optical finger navigation sensor on I2C2 at 0x57, its
++     * MOTION_L into GPIO 108 (bank 4, line 12). /machine/ring.motion takes
++     * the turns.
++     */
++    ring = i2c_slave_new("adbs-a330", 0x57);
++    if (diamond) {
++        qdev_prop_set_bit(DEVICE(ring), "delta-x", true);
++    }
++    object_property_add_child(OBJECT(machine), "ring", OBJECT(ring));
++    i2c_slave_realize_and_unref(ring, soc->i2c[1].bus, &error_fatal);
++    qdev_connect_gpio_out(DEVICE(ring), 0,
++                          qdev_get_gpio_in(DEVICE(&soc->gpio[3]), 12));
++
++    /* LCD_ID, a strap: its level holds through every reset. */
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio[J49_GPIO_LCD_ID_BANK]),
++                                  J49_GPIO_LCD_ID_LINE), lcd_id);
++    /*
++     * The Renesas panel: an R61529A1 controller on the RFBI. The Tianma's
++     * s6d05a1 takes its pixels from the DPI scanout, which needs no model.
++     */
++    if (!lcd_id) {
++        DeviceState *panel = qdev_new(TYPE_R61529A1);
++
++        object_property_add_child(OBJECT(machine), "panel", OBJECT(panel));
++        qdev_realize_and_unref(panel, NULL, &error_fatal);
++        object_property_set_link(OBJECT(&soc->dss), "dbi-panel",
++                                 OBJECT(panel), &error_fatal);
++    }
++    wheel = g_new0(struct J49Wheel, 1);
++    wheel->ring = OBJECT(ring);
++    wheel->direction = diamond ? 1 : -1;
++    wheel->slew = timer_new_ns(QEMU_CLOCK_VIRTUAL, j49_wheel_slew, wheel);
++    object_property_add(OBJECT(machine), "wheel-position", "int",
++                        j49_get_wheel, j49_set_wheel, NULL, wheel);
++
++    /*
++     * The board around the SoC (j49.board, -global j49.board.chardev=...):
++     * its button is the ring's click on the TPS65921's PWRON; it watches
++     * the battery disconnect (GPIO 161), the WL1271 enable (GPIO 103) and
++     * the piezo enable (GPIO 58).
++     */
++    board = qdev_new(TYPE_J49_BOARD);
++    object_property_add_child(OBJECT(machine), "board", OBJECT(board));
++    qdev_realize_and_unref(board, NULL, &error_fatal);
++    qdev_connect_gpio_out(board, 0, qdev_get_gpio_in(DEVICE(pmic), 0));
++    qdev_connect_gpio_out_named(board, "backplate-detached", 0,
++        qdev_get_gpio_in(DEVICE(&soc->gpio[2]), 1));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[5]), 1,
++                          qdev_get_gpio_in(board, J49_BOARD_IN_POWEROFF));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 26,
++                          qdev_get_gpio_in(board, J49_BOARD_IN_BEEPER_ENABLE));
++    /* The piezo: pwm-beeper on GPTIMER11's PWM pin (omap-pwm timer 11). */
++    qdev_connect_gpio_out_named(DEVICE(&soc->gpt[10]), OMAP3_GPTIMER_PWM_HZ, 0,
++                                qdev_get_gpio_in_named(board, J49_BOARD_BEEPER,
++                                                       0));
++    j49_init_wifi(soc, board);
++    /* Diamond's CC2530 uses UART2 (serial_hd(1)); the host owns its peer. */
++    if (!diamond) {
++        j49_init_ncp(soc);
++    }
++
++    if (nand) {
++        rom = g_new0(struct J49RomBoot, 1);
++        rom->soc = soc;
++        rom->blk = nand;
++        rom->machine = diamond ? "diamond" : "j49";
++        qemu_register_reset(j49_rom_boot, rom);
++    }
++}
++
++static void j49_init(MachineState *machine)
++{
++    nest_omap_init(machine, false,
++                   strcmp(J49_MACHINE(machine)->lcd_panel, "renesas") != 0);
++}
++
++static void diamond_init(MachineState *machine)
++{
++    nest_omap_init(machine, true, true);
++}
++
++static void j49_instance_init(Object *obj)
++{
++    J49_MACHINE(obj)->lcd_panel = g_strdup("tianma");
++}
++
++static void j49_finalize(Object *obj)
++{
++    g_free(J49_MACHINE(obj)->lcd_panel);
++}
++
++static char *j49_get_lcd_panel(Object *obj, Error **errp)
++{
++    return g_strdup(J49_MACHINE(obj)->lcd_panel);
++}
++
++static void j49_set_lcd_panel(Object *obj, const char *value, Error **errp)
++{
++    if (strcmp(value, "tianma") != 0 && strcmp(value, "renesas") != 0) {
++        error_setg(errp, "lcd-panel is tianma or renesas, not '%s'", value);
++        return;
++    }
++    g_free(J49_MACHINE(obj)->lcd_panel);
++    J49_MACHINE(obj)->lcd_panel = g_strdup(value);
++}
++
++static void j49_machine_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    object_class_property_add_str(oc, "lcd-panel", j49_get_lcd_panel,
++                                  j49_set_lcd_panel);
++    object_class_property_set_description(oc, "lcd-panel",
++        "The panel LCD_ID names on Display-2.11 and later: tianma "
++        "(default) or renesas");
++    mc->desc = "Nest Learning Thermostat gen 2 (AM3703, 'j49')";
++    mc->init = j49_init;
++    mc->min_cpus = 1;
++    mc->max_cpus = 1;
++    mc->default_cpus = 1;
++    mc->default_ram_size = J49_RAM_SIZE;
++    mc->default_ram_id = "j49.ram";
++}
++
++static const TypeInfo j49_machine_type = {
++    .name = TYPE_J49_MACHINE,
++    .parent = TYPE_MACHINE,
++    .interfaces = arm_machine_interfaces,
++    .instance_size = sizeof(J49MachineState),
++    .instance_init = j49_instance_init,
++    .instance_finalize = j49_finalize,
++    .class_init = j49_machine_class_init,
++};
++
++static void j49_register_types(void)
++{
++    type_register_static(&j49_machine_type);
++}
++
++type_init(j49_register_types)
++
++static void diamond_machine_class_init(MachineClass *mc)
++{
++    mc->desc = "Nest Learning Thermostat gen 1 (AM3703, 'diamond')";
++    mc->init = diamond_init;
++    mc->min_cpus = 1;
++    mc->max_cpus = 1;
++    mc->default_cpus = 1;
++    mc->default_ram_size = J49_RAM_SIZE;
++    mc->default_ram_id = "diamond.ram";
++}
++
++DEFINE_MACHINE_ARM("diamond", diamond_machine_class_init)
+diff --git a/hw/arm/j49_board.c b/hw/arm/j49_board.c
+new file mode 100644
+index 0000000..5edecba
+--- /dev/null
++++ b/hw/arm/j49_board.c
+@@ -0,0 +1,266 @@
++/*
++ * The board around the AM3703, as a chardev - Nest gen 2 (j49)
++ *
++ * The other end of the j49's front controls and of the lines its firmware
++ * drives, so something outside QEMU can press the button and watch the
++ * board, with nothing in the guest knowing it is being watched. It speaks
++ * the protocol of the flintstone's board device, which run.sh --ui's page
++ * already understands:
++ *
++ *   HU-BUTTON   (out of this device, into the TPS65921's PWRON) the
++ *               ring's click, twl4030_pwrbutton, KEY_POWER.
++ *   POWEROFF    (GPIO 161) the battery disconnect: Linux's power-off
++ *               raises it to cut the board's power.
++ *   WIFI-ENABLE (GPIO 103) the WL1271's enable.
++ *   BEEPER-EN   (GPIO 58) the piezo's enable (active low).
++ *   BEEPER      the piezo's drive, as its frequency in Hz.
++ *
++ * Lines out, one per change, stamped with guest time in microseconds
++ * (level in permille, 0 and 1000; Hz for BEEPER):
++ *
++ *   POWEROFF out 1000 1234567
++ *   HU-BUTTON in 1000 1234567
++ *
++ * Lines in:
++ *
++ *   set HU-BUTTON 1             press the button (0 = release)
++ *   hold HU-BUTTON 1 3000       press it for 3000 ms of guest time
++ *   dump                        report every line again
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "chardev/char-fe.h"
++#include "hw/arm/j49_board.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "system/runstate.h"
++
++static const char *const j49_board_in_names[J49_BOARD_IN] = {
++    "POWEROFF",
++    "WIFI-ENABLE",
++    "BEEPER-EN",
++};
++
++struct J49BoardState {
++    DeviceState parent_obj;
++
++    CharFrontend chr;
++    QEMUTimer *hold;            /* ends the pending "hold" */
++    int hold_level;
++    GString *cmd;
++
++    bool poweroff_exit;
++
++    qemu_irq button;            /* into the TPS65921's PWRON */
++    bool button_level;
++    qemu_irq detached;
++    bool detached_level;
++
++    bool lines[J49_BOARD_IN];
++    int beeper_hz;
++};
++
++static void board_emit(J49BoardState *s, const char *name, char dir, int level)
++{
++    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    g_autofree char *line = g_strdup_printf("%s %s %d %" PRId64 "\n", name,
++                                            dir == 'i' ? "in" : "out", level,
++                                            t / SCALE_US);
++
++    qemu_chr_fe_write_all(&s->chr, (const uint8_t *)line, strlen(line));
++}
++
++static void board_set_button(J49BoardState *s, bool level)
++{
++    if (level == s->button_level) {
++        return;
++    }
++    s->button_level = level;
++    qemu_set_irq(s->button, level);
++    board_emit(s, "HU-BUTTON", 'i', level ? 1000 : 0);
++}
++
++static void board_set_line(J49BoardState *s, int line, bool level)
++{
++    if (level == s->lines[line]) {
++        return;
++    }
++    s->lines[line] = level;
++    board_emit(s, j49_board_in_names[line], 'o', level ? 1000 : 0);
++
++    if (line == J49_BOARD_IN_POWEROFF && level && s->poweroff_exit) {
++        /* The firmware believes it just cut the board's power. */
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++    }
++}
++
++static void board_hold_end(void *opaque)
++{
++    J49BoardState *s = opaque;
++
++    board_set_button(s, !s->hold_level);
++}
++
++static void board_command(J49BoardState *s, const char *line)
++{
++    g_auto(GStrv) argv = g_strsplit(line, " ", 0);
++    char *end;
++    int64_t ms;
++    int level;
++
++    if (!argv[0] || !*argv[0]) {
++        return;
++    }
++    if (!strcmp(argv[0], "dump")) {
++        board_emit(s, "HU-BUTTON", 'i', s->button_level ? 1000 : 0);
++        for (int i = 0; i < J49_BOARD_IN; i++) {
++            board_emit(s, j49_board_in_names[i], 'o', s->lines[i] ? 1000 : 0);
++        }
++        board_emit(s, "BEEPER", 'o', s->beeper_hz);
++        board_emit(s, "BP-DETACHED", 'i', s->detached_level ? 1000 : 0);
++        return;
++    }
++    if (!strcmp(argv[0], "set") && argv[1] && argv[2] && !argv[3] &&
++        !strcmp(argv[1], "BP-DETACHED") &&
++        (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
++        s->detached_level = argv[2][0] == '1';
++        qemu_set_irq(s->detached, s->detached_level);
++        board_emit(s, "BP-DETACHED", 'i', s->detached_level ? 1000 : 0);
++        return;
++    }
++    if ((!strcmp(argv[0], "set") || !strcmp(argv[0], "hold")) &&
++        argv[1] && argv[2] && !strcmp(argv[1], "HU-BUTTON") &&
++        (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
++        level = argv[2][0] == '1';
++        if (!strcmp(argv[0], "set") && !argv[3]) {
++            board_set_button(s, level);
++            return;
++        }
++        if (!strcmp(argv[0], "hold") && argv[3] && !argv[4]) {
++            ms = g_ascii_strtoll(argv[3], &end, 10);
++            if (ms > 0 && !*end) {
++                if (timer_pending(s->hold)) {
++                    timer_del(s->hold);
++                    board_hold_end(s);
++                }
++                s->hold_level = level;
++                board_set_button(s, level);
++                timer_mod(s->hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                   ms * SCALE_MS);
++                return;
++            }
++        }
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "j49.board: bad command '%s'\n", line);
++}
++
++static int board_chr_can_read(void *opaque)
++{
++    return 256;
++}
++
++static void board_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    J49BoardState *s = opaque;
++
++    for (int i = 0; i < size; i++) {
++        if (buf[i] == '\n') {
++            board_command(s, s->cmd->str);
++            g_string_truncate(s->cmd, 0);
++        } else if (buf[i] != '\r') {
++            g_string_append_c(s->cmd, buf[i]);
++        }
++    }
++}
++
++static void board_chr_event(void *opaque, QEMUChrEvent event)
++{
++    J49BoardState *s = opaque;
++
++    if (event == CHR_EVENT_OPENED) {
++        g_string_truncate(s->cmd, 0);
++        board_command(s, "dump");
++    }
++}
++
++static void board_gpio_in(void *opaque, int line, int level)
++{
++    board_set_line(opaque, line, level != 0);
++}
++
++static void board_beeper(void *opaque, int n, int hz)
++{
++    J49BoardState *s = opaque;
++
++    if (hz != s->beeper_hz) {
++        s->beeper_hz = hz;
++        board_emit(s, "BEEPER", 'o', hz);
++    }
++}
++
++static void board_reset(DeviceState *dev)
++{
++    J49BoardState *s = J49_BOARD(dev);
++
++    if (s->hold) {
++        timer_del(s->hold);
++    }
++    memset(s->lines, 0, sizeof(s->lines));
++    s->button_level = false;
++    qemu_set_irq(s->button, 0);
++}
++
++static void board_realize(DeviceState *dev, Error **errp)
++{
++    J49BoardState *s = J49_BOARD(dev);
++
++    qdev_init_gpio_out(dev, &s->button, 1);
++    qdev_init_gpio_out_named(dev, &s->detached, "backplate-detached", 1);
++    qdev_init_gpio_in(dev, board_gpio_in, J49_BOARD_IN);
++    qdev_init_gpio_in_named(dev, board_beeper, J49_BOARD_BEEPER, 1);
++
++    s->cmd = g_string_new(NULL);
++    s->hold = timer_new_ns(QEMU_CLOCK_VIRTUAL, board_hold_end, s);
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_chr_fe_set_handlers(&s->chr, board_chr_can_read, board_chr_read,
++                                 board_chr_event, NULL, s, NULL, true);
++    }
++}
++
++static const Property board_properties[] = {
++    DEFINE_PROP_CHR("chardev", J49BoardState, chr),
++    /* POWEROFF cuts the board's power; when the UI watches, QEMU exits. */
++    DEFINE_PROP_BOOL("poweroff-exit", J49BoardState, poweroff_exit, false),
++};
++
++static void board_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = board_realize;
++    device_class_set_legacy_reset(dc, board_reset);
++    device_class_set_props(dc, board_properties);
++    dc->desc = "Nest gen 2 board (button and power lines via chardev)";
++}
++
++static const TypeInfo board_info = {
++    .name = TYPE_J49_BOARD,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(J49BoardState),
++    .class_init = board_class_init,
++};
++
++static void board_register_types(void)
++{
++    type_register_static(&board_info);
++}
++
++type_init(board_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index c3faef6..76ba3d0 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -41,6 +41,7 @@ arm_common_ss.add(when: 'CONFIG_FSL_IMX31', if_true: files('fsl-imx31.c', 'kzm.c
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX6', if_true: files('fsl-imx6.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX6SX', if_true: files('fsl-imx6sx.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3630.c'))
++arm_common_ss.add(when: 'CONFIG_J49', if_true: files('j49.c', 'j49_board.c'))
+ arm_common_ss.add(when: 'CONFIG_FLINTSTONE', if_true: files('flintstone.c'))
+ arm_common_ss.add(when: 'CONFIG_NEST_BOARD', if_true: files('flintstone_board.c'))
+ arm_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+diff --git a/include/hw/arm/j49_board.h b/include/hw/arm/j49_board.h
+new file mode 100644
+index 0000000..ec3d0a5
+--- /dev/null
++++ b/include/hw/arm/j49_board.h
+@@ -0,0 +1,30 @@
++/*
++ * The board around the AM3703, as a chardev - Nest gen 2 (j49)
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_J49_BOARD_H
++#define HW_ARM_J49_BOARD_H
++
++#include "qom/object.h"
++
++#define TYPE_J49_BOARD "j49.board"
++
++typedef struct J49BoardState J49BoardState;
++DECLARE_INSTANCE_CHECKER(J49BoardState, J49_BOARD, TYPE_J49_BOARD)
++
++/* GPIO inputs: lines the firmware drives */
++enum {
++    J49_BOARD_IN_POWEROFF = 0,      /* GPIO 161, battery disconnect */
++    J49_BOARD_IN_WIFI_ENABLE,       /* GPIO 103, WL1271 enable */
++    J49_BOARD_IN_BEEPER_ENABLE,     /* GPIO 58, piezo enable (active low) */
++    J49_BOARD_IN
++};
++
++/* named GPIO input: the piezo's drive frequency in Hz */
++#define J49_BOARD_BEEPER "beeper"
++
++#endif /* HW_ARM_J49_BOARD_H */
+-- 
+2.54.0 (Apple Git-157)
+

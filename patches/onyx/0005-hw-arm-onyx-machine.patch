@@ -1,0 +1,469 @@
+From d06880ce789997f4abcd7be25b59f378ad92db65 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 5/5] hw/arm: onyx machine
+
+The Nest Thermostat E ('onyx'): memory, NAND and board identity, U-Boot
+from the NAND boot partition, development Linux and mask ROM USB boot,
+the boot UART and LPDDR2, ADC1 for the battery and ring, the piezo on
+PWM8, the BCM43341 on usdhc2 and the Thread radio on ECSPI4.
+---
+ MAINTAINERS        |   5 +
+ hw/arm/Kconfig     |   9 ++
+ hw/arm/meson.build |   1 +
+ hw/arm/onyx.c      | 395 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 410 insertions(+)
+ create mode 100644 hw/arm/onyx.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8694819..e3aa230 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -896,6 +896,11 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/misc/imx6sx_tempmon.c
+ 
++Nest Onyx / i.MX6UL
++L: qemu-arm@nongnu.org
++S: Orphan
++F: hw/arm/onyx.c
++
+ Nest Learning Thermostat (2nd gen) / AM3703
+ L: qemu-arm@nongnu.org
+ S: Orphan
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6ae0563..588eed7 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -224,6 +224,15 @@ config FLINTSTONE
+     select LM3695
+     select EM35X_NCP
+ 
++config ONYX
++    bool
++    default y
++    depends on TCG && ARM
++    select FSL_IMX6UL
++    select NEST_BOARD
++    select LM3695
++    select SPINEL_NCP
++
+ config J49
+     bool
+     default y
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 200901b..1f429d1 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -93,6 +93,7 @@ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MP_EVK', if_true: files('imx8mp-evk.c'))
+ arm_ss.add(when: 'CONFIG_ARM_SMMUV3', if_true: files('smmuv3.c'))
+ arm_ss.add(when: 'CONFIG_ARM_SMMUV3_ACCEL', if_true: files('smmuv3-accel.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('fsl-imx6ul.c', 'mcimx6ul-evk.c'))
++arm_common_ss.add(when: 'CONFIG_ONYX', if_true: files('onyx.c'))
+ arm_common_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_XEN', if_true: files(
+   'xen-stubs.c',
+diff --git a/hw/arm/onyx.c b/hw/arm/onyx.c
+new file mode 100644
+index 0000000..b6de5fe
+--- /dev/null
++++ b/hw/arm/onyx.c
+@@ -0,0 +1,395 @@
++/*
++ * Nest Thermostat E (Onyx), i.MX6UL.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "hw/arm/fsl-imx6ul.h"
++#include "hw/core/loader.h"
++#include "hw/i2c/i2c.h"
++#include "hw/arm/flintstone_board.h"
++#include "hw/core/irq.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/split-irq.h"
++#include "hw/misc/spinel_ncp.h"
++#include "hw/net/bcm43341.h"
++#include "hw/sd/sd.h"
++#include "hw/ssi/ssi.h"
++#include "net/net.h"
++#include "qapi/visitor.h"
++#include "system/block-backend-global-state.h"
++#include "system/block-backend-io.h"
++#include "system/reset.h"
++#include "system/qtest.h"
++
++#define TYPE_ONYX_MACHINE MACHINE_TYPE_NAME("onyx")
++OBJECT_DECLARE_SIMPLE_TYPE(OnyxMachineState, ONYX_MACHINE)
++
++struct OnyxMachineState {
++    MachineState parent_obj;
++    MemoryRegion ram_alias;
++    bool secure_boot;
++    bool usb_boot;
++    char *boot_rom;
++};
++
++#define ONYX_RAM_SIZE (128 * MiB)
++#define ONYX_FW_NAND_OFF 0x100000
++#define ONYX_FW_IVT_OFF  0x400
++#define ONYX_FW_MAX_SIZE 0x180000
++
++static void onyx_boot(void *opaque)
++{
++    MachineState *machine = opaque;
++    FslIMX6ULState *soc = FSL_IMX6UL(
++        object_resolve_path_component(OBJECT(machine), "soc"));
++    g_autofree char *image = NULL;
++    gsize len;
++    uint32_t start, entry;
++
++    cpu_reset(first_cpu);
++    /* Boot-ROM clock setup: 792 MHz PLL, divided by two by U-Boot. */
++    soc->ccm.analog[CCM_ANALOG_PLL_ARM] = BIT(31) | BIT(13) | 66;
++    soc->ccm.analog[USB_ANALOG_DIGPROG] = 0x00640002;
++    if (machine->firmware) {
++        if (!g_file_get_contents(machine->firmware, &image, &len, NULL) ||
++            len < 32 || (uint8_t)image[0] != 0xd1 ||
++            lduw_be_p(image + 1) != 32) {
++            error_report("onyx: -bios requires an i.MX IVT image (.imx)");
++            exit(1);
++        }
++        entry = ldl_le_p(image + 4);
++        start = ldl_le_p(image + 20);
++    } else {
++        BlockBackend *nand = blk_by_name("nand");
++        uint8_t ivt[32], data[12];
++        uint32_t self, boot_data;
++
++        if (blk_pread(nand, ONYX_FW_NAND_OFF + ONYX_FW_IVT_OFF,
++                      sizeof(ivt), ivt, 0) < 0 ||
++            ivt[0] != 0xd1 || lduw_be_p(ivt + 1) != sizeof(ivt)) {
++            error_report("onyx: NAND has no valid U-Boot IVT");
++            exit(1);
++        }
++        entry = ldl_le_p(ivt + 4);
++        self = ldl_le_p(ivt + 20);
++        boot_data = ldl_le_p(ivt + 16);
++        if (boot_data < self || boot_data - self >
++            ONYX_FW_MAX_SIZE - ONYX_FW_IVT_OFF - sizeof(data) ||
++            blk_pread(nand, ONYX_FW_NAND_OFF + ONYX_FW_IVT_OFF +
++                      (uint64_t)boot_data - self, sizeof(data), data, 0) < 0) {
++            error_report("onyx: NAND has invalid U-Boot boot data");
++            exit(1);
++        }
++        start = ldl_le_p(data);
++        len = ldl_le_p(data + 4);
++        if ((uint64_t)start + ONYX_FW_IVT_OFF != self ||
++            len < ONYX_FW_IVT_OFF + sizeof(ivt) ||
++            len > ONYX_FW_MAX_SIZE || ldl_le_p(data + 8) != 0) {
++            error_report("onyx: unsupported NAND U-Boot image layout");
++            exit(1);
++        }
++        image = g_malloc(len);
++        if (blk_pread(nand, ONYX_FW_NAND_OFF, len, image, 0) < 0) {
++            error_report("onyx: cannot read U-Boot from NAND");
++            exit(1);
++        }
++    }
++    if (start < FSL_IMX6UL_MMDC_ADDR ||
++        (uint64_t)start + len > FSL_IMX6UL_MMDC_ADDR + ONYX_RAM_SIZE ||
++        entry < start || (uint64_t)entry >= (uint64_t)start + len) {
++        error_report("onyx: firmware loads outside DDR or entry outside image");
++        exit(1);
++    }
++    /* DDR is host RAM; DCD execution and DDR training are not modelled. */
++    cpu_physical_memory_write(start, image, len);
++    cpu_set_pc(first_cpu, entry);
++
++    if (ONYX_MACHINE(machine)->usb_boot) {
++        /*
++         * Emulate the state the boot ROM leaves after a USB serial-download
++         * boot: U-Boot's is_boot_from_usb() reads USBPHY1_PWD bit 20, which
++         * the reset value keeps set. Clearing it through the MMIO interface
++         * keeps the USB PHY device state consistent.
++         */
++        uint32_t pwd = 0x001e1c00 & ~BIT(20);
++
++        cpu_physical_memory_write(FSL_IMX6UL_USBPHY1_ADDR, &pwd, sizeof(pwd));
++    }
++}
++
++static void onyx_reset(MachineState *machine, ResetType type)
++{
++    FslIMX6ULState *soc = FSL_IMX6UL(
++        object_resolve_path_component(OBJECT(machine), "soc"));
++
++    qemu_devices_reset(type);
++    soc->ccm.analog[USB_ANALOG_DIGPROG] = 0x00640002;
++    /* The active-low front button is released at reset. */
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio[1]), 8), 1);
++    if (!qtest_enabled() && !ONYX_MACHINE(machine)->boot_rom) {
++        onyx_boot(machine);
++    }
++}
++
++/* /machine/wheel-position: the adc's signed detent count, either way round. */
++static void onyx_get_wheel(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    visit_type_int64(v, name, opaque, errp);
++}
++
++static void onyx_set_wheel(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    visit_type_int64(v, name, opaque, errp);
++}
++
++/*
++ * WiFi: the BCM43341 (brcmfmac, brcmfmac43340-sdio) on usdhc2. Its
++ * WL_REG_ON is GPIO2_IO16 (the brcm_wifi exporter's "reset"), which also
++ * goes to the board report; its host wake is GPIO2_IO17.
++ */
++static void onyx_init_wifi(FslIMX6ULState *soc, DeviceState *board)
++{
++    DeviceState *card = qdev_new(TYPE_SDIO_CARD);
++    DeviceState *chip = qdev_new(TYPE_BCM43341);
++    DeviceState *reg_on = qdev_new(TYPE_SPLIT_IRQ);
++
++    qemu_configure_nic_device(chip, true, NULL);
++    qdev_realize_and_unref(chip, NULL, &error_fatal);
++
++    /* Broadcom's IDs, and no standard class: the driver matches either. */
++    qdev_prop_set_uint8(card, "class", 0);
++    qdev_prop_set_uint16(card, "vendor-id", 0x02d0);
++    qdev_prop_set_uint16(card, "device-id", 0xa94d);
++    qdev_prop_set_uint16(card, "device-id-f2", 0xa94d);
++    object_property_set_link(OBJECT(card), "function-device", OBJECT(chip),
++                             &error_fatal);
++    qdev_realize_and_unref(card,
++                           qdev_get_child_bus(DEVICE(&soc->usdhc[1]),
++                                              "sd-bus"),
++                           &error_fatal);
++
++    qdev_prop_set_uint32(reg_on, "num-lines", 3);
++    qdev_realize_and_unref(reg_on, NULL, &error_fatal);
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 16,
++                          qdev_get_gpio_in(reg_on, 0));
++    qdev_connect_gpio_out(reg_on, 0,
++                          qdev_get_gpio_in(board,
++                                           FLINTSTONE_BOARD_IN_WIFI_RESET));
++    qdev_connect_gpio_out(reg_on, 1,
++                          qdev_get_gpio_in_named(card, "power", 0));
++    qdev_connect_gpio_out(reg_on, 2,
++                          qdev_get_gpio_in_named(chip, "power", 0));
++
++    qdev_connect_gpio_out_named(chip, "card-int", 0,
++                                qdev_get_gpio_in_named(card, "card-int", 0));
++    qdev_connect_gpio_out_named(chip, "host-wake", 0,
++                                qdev_get_gpio_in(DEVICE(&soc->gpio[1]), 17));
++}
++
++/*
++ * The Thread radio: an EM358 running OpenThread's NCP on ECSPI4, chip
++ * select GPIO2_IO15, nRESET GPIO2_IO19 (the em35x-gpios exporter's
++ * "reset"), nWAKE GPIO2_IO2 ("wake", the bootloader's bootmode), its
++ * interrupt on GPIO2_IO18 ("irq").
++ */
++static void onyx_init_ncp(FslIMX6ULState *soc)
++{
++    DeviceState *ncp = qdev_new(TYPE_SPINEL_NCP);
++
++    qdev_realize_and_unref(ncp, qdev_get_child_bus(DEVICE(&soc->spi[3]),
++                                                   "spi"), &error_fatal);
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 15,
++                          qdev_get_gpio_in_named(ncp, SPINEL_NCP_NSSEL, 0));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 19,
++                          qdev_get_gpio_in_named(ncp, SPINEL_NCP_NRESET, 0));
++    qdev_connect_gpio_out(DEVICE(&soc->gpio[1]), 2,
++                          qdev_get_gpio_in_named(ncp, SPINEL_NCP_NWAKE, 0));
++    qdev_connect_gpio_out_named(ncp, SPINEL_NCP_NINT, 0,
++                                qdev_get_gpio_in(DEVICE(&soc->gpio[1]), 18));
++}
++
++static void onyx_init(MachineState *machine)
++{
++    DeviceState *soc, *board, *adc;
++    BlockBackend *nand = blk_by_name("nand");
++    uint8_t *fuses;
++
++    if (machine->ram_size != ONYX_RAM_SIZE) {
++        error_report("onyx: this board has 128 MiB of LPDDR2");
++        exit(1);
++    }
++    soc = qdev_new(TYPE_FSL_IMX6UL);
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    qdev_prop_set_bit(soc, "usb0-peripheral", true);
++    /*
++     * ADC1 (nestlabs,vf610-adc-magwheel): Hall pair on channels 7 and 6,
++     * adc-div-battery on channel 4 behind a 169k/124k divider and the
++     * 1.8 V reference. 3756 reads as a 3.90 V pack.
++     */
++    adc = DEVICE(&FSL_IMX6UL(soc)->adc[0]);
++    qdev_prop_set_uint32(adc, "wheel-channel1", 7);
++    qdev_prop_set_uint32(adc, "wheel-channel2", 6);
++    qdev_prop_set_uint32(adc, "battery-channel", 4);
++    qdev_prop_set_uint32(adc, "ch0-sample", 3756);
++    qdev_prop_set_bit(adc, "ungated", true);
++    if (nand) {
++        qdev_prop_set_drive_err(DEVICE(&FSL_IMX6UL(soc)->gpmi), "drive", nand,
++                                &error_fatal);
++    }
++    qdev_realize_and_unref(soc, NULL, &error_fatal);
++    board = qdev_new(TYPE_FLINTSTONE_BOARD);
++    object_property_add_child(OBJECT(machine), "board", OBJECT(board));
++    qdev_realize_and_unref(board, NULL, &error_fatal);
++    qdev_connect_gpio_out(board, 0,
++                          qemu_irq_invert(qdev_get_gpio_in(
++                              DEVICE(&FSL_IMX6UL(soc)->gpio[1]), 8)));
++    qdev_connect_gpio_out_named(board, FLINTSTONE_BOARD_DETECT, 0,
++                                qdev_get_gpio_in(
++                                    DEVICE(&FSL_IMX6UL(soc)->gpio[3]), 28));
++    onyx_init_wifi(FSL_IMX6UL(soc), board);
++    onyx_init_ncp(FSL_IMX6UL(soc));
++    qdev_connect_gpio_out(DEVICE(&FSL_IMX6UL(soc)->gpio[1]), 21,
++                          qdev_get_gpio_in(board,
++                                           FLINTSTONE_BOARD_IN_HALL_ENABLE));
++    qdev_connect_gpio_out(DEVICE(&FSL_IMX6UL(soc)->gpio[1]), 4,
++                          qdev_get_gpio_in(board,
++                                           FLINTSTONE_BOARD_IN_VBATT_ENABLE));
++    qdev_connect_gpio_out(DEVICE(&FSL_IMX6UL(soc)->gpio[1]), 6,
++                          qdev_get_gpio_in(board,
++                                           FLINTSTONE_BOARD_IN_BEEPER_ENABLE));
++    /* The piezo: PWM8 (product.config beep_controller 7), 24 MHz perclk. */
++    qdev_connect_gpio_out_named(DEVICE(&FSL_IMX6UL(soc)->pwm[7]), "tone", 0,
++                                qdev_get_gpio_in_named(board,
++                                                       FLINTSTONE_BOARD_BEEPER,
++                                                       0));
++    i2c_slave_create_simple(FSL_IMX6UL(soc)->i2c[1].bus, "lm3695", 0x63);
++    object_property_add(OBJECT(machine), "wheel-position", "int",
++                        onyx_get_wheel, onyx_set_wheel, NULL,
++                        &IMX6_ADC(adc)->wheel_position);
++    object_property_add_alias(OBJECT(machine), "usb-vbus",
++                              OBJECT(&FSL_IMX6UL(soc)->usb0_udc), "vbus");
++    object_property_add_alias(OBJECT(machine), "usb-connected",
++                              OBJECT(&FSL_IMX6UL(soc)->usb0_udc),
++                              "cable-connected");
++    /* Synthetic identity, closed security configuration and thermal trim. */
++    fuses = memory_region_get_ram_ptr(&FSL_IMX6UL(soc)->ocotp);
++    stl_le_p(fuses + 0x410, 0x00000001);
++    stl_le_p(fuses + 0x420, 0x51454d55);
++    stl_le_p(fuses + 0x460, ONYX_MACHINE(machine)->secure_boot ? 2 : 0);
++    stl_le_p(fuses + 0x4e0, 1500U << 20);
++    memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
++                                machine->ram);
++    /* The 128 MiB LPDDR2 repeats in the board's 256 MiB CS0 window. */
++    memory_region_init_alias(&ONYX_MACHINE(machine)->ram_alias, OBJECT(machine),
++                             "onyx.ram-alias", machine->ram, 0, ONYX_RAM_SIZE);
++    memory_region_add_subregion(get_system_memory(),
++                                FSL_IMX6UL_MMDC_ADDR + ONYX_RAM_SIZE,
++                                &ONYX_MACHINE(machine)->ram_alias);
++    if (ONYX_MACHINE(machine)->boot_rom) {
++        if (machine->firmware ||
++            get_image_size(ONYX_MACHINE(machine)->boot_rom, &error_fatal) !=
++            FSL_IMX6UL_ROM_SIZE) {
++            error_report("onyx: boot-rom requires a 98304-byte dump "
++                         "and no -bios");
++            exit(1);
++        }
++        if (rom_add_file_fixed(ONYX_MACHINE(machine)->boot_rom, 0, -1) < 0) {
++            error_report("onyx: cannot load boot-rom");
++            exit(1);
++        }
++    }
++    if (!qtest_enabled() && !machine->firmware && !nand &&
++        !ONYX_MACHINE(machine)->boot_rom) {
++        error_report("onyx: supply NAND with -drive if=none,id=nand,file=FILE");
++        exit(1);
++    }
++}
++
++static void onyx_instance_init(Object *obj)
++{
++    OnyxMachineState *s = ONYX_MACHINE(obj);
++
++    s->secure_boot = true;
++}
++
++static bool onyx_get_usb_boot(Object *obj, Error **errp)
++{
++    return ONYX_MACHINE(obj)->usb_boot;
++}
++
++static void onyx_set_usb_boot(Object *obj, bool value, Error **errp)
++{
++    ONYX_MACHINE(obj)->usb_boot = value;
++}
++
++static bool onyx_get_secure_boot(Object *obj, Error **errp)
++{
++    return ONYX_MACHINE(obj)->secure_boot;
++}
++
++static void onyx_set_secure_boot(Object *obj, bool value, Error **errp)
++{
++    ONYX_MACHINE(obj)->secure_boot = value;
++}
++
++static char *onyx_get_boot_rom(Object *obj, Error **errp)
++{
++    return g_strdup(ONYX_MACHINE(obj)->boot_rom);
++}
++
++static void onyx_set_boot_rom(Object *obj, const char *value, Error **errp)
++{
++    g_free(ONYX_MACHINE(obj)->boot_rom);
++    ONYX_MACHINE(obj)->boot_rom = g_strdup(value);
++}
++
++static void onyx_finalize(Object *obj)
++{
++    g_free(ONYX_MACHINE(obj)->boot_rom);
++}
++
++static void onyx_machine_init(ObjectClass *klass, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(klass);
++    ObjectClass *oc = OBJECT_CLASS(mc);
++
++    object_class_property_add_bool(oc, "secure-boot", onyx_get_secure_boot,
++                                   onyx_set_secure_boot);
++    object_class_property_add_bool(oc, "usb-boot", onyx_get_usb_boot,
++                                   onyx_set_usb_boot);
++    object_class_property_add_str(oc, "boot-rom", onyx_get_boot_rom,
++                                  onyx_set_boot_rom);
++    mc->desc = "Nest Thermostat E (Onyx, i.MX6UL)";
++    mc->init = onyx_init;
++    mc->reset = onyx_reset;
++    mc->max_cpus = FSL_IMX6UL_NUM_CPUS;
++    mc->ignore_memory_transaction_failures = true;
++    mc->default_ram_size = ONYX_RAM_SIZE;
++    mc->default_ram_id = "onyx.ram";
++}
++
++static const TypeInfo onyx_machine_type = {
++    .name = TYPE_ONYX_MACHINE,
++    .parent = TYPE_MACHINE,
++    .interfaces = arm_machine_interfaces,
++    .instance_size = sizeof(OnyxMachineState),
++    .instance_init = onyx_instance_init,
++    .instance_finalize = onyx_finalize,
++    .class_init = onyx_machine_init,
++};
++
++static void onyx_register_types(void)
++{
++    type_register_static(&onyx_machine_type);
++}
++
++type_init(onyx_register_types)
+-- 
+2.54.0 (Apple Git-157)
+

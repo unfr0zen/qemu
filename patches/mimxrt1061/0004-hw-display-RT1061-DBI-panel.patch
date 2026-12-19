@@ -1,0 +1,345 @@
+From de18a6db023adbad6c1317dc5ae04d7a0c3f41e8 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 4/5] hw/display: RT1061 DBI panel
+
+The RT1061's DBI panel, mounted in landscape.
+---
+ hw/display/meson.build  |   1 +
+ hw/display/rt1061_dbi.c | 312 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 313 insertions(+)
+ create mode 100644 hw/display/rt1061_dbi.c
+
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 8cb595f..a5788c2 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -45,6 +45,7 @@ system_ss.add(when: 'CONFIG_NEXTCUBE', if_true: files('next-fb.c'))
+ system_ss.add(when: 'CONFIG_VGA', if_true: files('vga.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-dmabuf.c'))
+ system_ss.add(when: 'CONFIG_DM163', if_true: files('dm163.c'))
++system_ss.add(when: 'CONFIG_MIMXRT1061', if_true: files('rt1061_dbi.c'))
+ 
+ stub_ss.add([files('acpi-vga-stub.c'), pixman])
+ if (config_all_devices.has_key('CONFIG_VGA_CIRRUS') or
+diff --git a/hw/display/rt1061_dbi.c b/hw/display/rt1061_dbi.c
+new file mode 100644
+index 0000000..27bbced
+--- /dev/null
++++ b/hw/display/rt1061_dbi.c
+@@ -0,0 +1,312 @@
++/*
++ * i.MX RT1061 SEMC DBI port and Nest parallel LCD.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/units.h"
++#include "hw/core/sysbus.h"
++#include "ui/console.h"
++
++#define TYPE_RT1061_DBI "rt1061-dbi"
++OBJECT_DECLARE_SIMPLE_TYPE(Rt1061Dbi, RT1061_DBI)
++
++#define PANEL_WIDTH 240
++#define PANEL_HEIGHT 320
++#define LCD_WIDTH PANEL_HEIGHT
++#define LCD_HEIGHT PANEL_WIDTH
++#define SEMC_MCR 0x00
++#define SEMC_BR7 0x2c
++#define SEMC_STS0 0xc0
++#define SEMC_DBI_CR0 0x80
++#define SEMC_DBI_DATA BIT(0)
++#define PANEL_COMMAND BIT(16)
++
++#define DCS_RESET       0x01
++#define DCS_SLEEP_IN    0x10
++#define DCS_SLEEP_OUT   0x11
++#define DCS_DISPLAY_OFF 0x28
++#define DCS_DISPLAY_ON  0x29
++#define DCS_COLUMNS     0x2a
++#define DCS_ROWS        0x2b
++#define DCS_WRITE       0x2c
++#define DCS_MADCTL      0x36
++#define DCS_WRITE_NEXT  0x3c
++
++struct Rt1061Dbi {
++    SysBusDevice parent_obj;
++    MemoryRegion regs_mmio;
++    MemoryRegion lcd_mmio;
++    QemuConsole *console;
++    uint32_t regs[0x100 / 4];
++    uint32_t pixels[LCD_WIDTH * LCD_HEIGHT];
++    uint16_t start[2], end[2], pos[2];
++    uint8_t command;
++    uint8_t madctl;
++    uint8_t parameters[4];
++    unsigned int received;
++    bool display_on;
++    bool sleeping;
++    bool dirty;
++};
++
++static void rt1061_dbi_reset_panel(Rt1061Dbi *s)
++{
++    s->start[0] = s->start[1] = 0;
++    s->end[0] = PANEL_WIDTH - 1;
++    s->end[1] = PANEL_HEIGHT - 1;
++    s->pos[0] = s->pos[1] = 0;
++    s->command = 0;
++    s->madctl = 0;
++    s->received = 0;
++    s->display_on = false;
++    s->sleeping = true;
++    memset(s->pixels, 0, sizeof(s->pixels));
++    s->dirty = true;
++}
++
++static void rt1061_dbi_command(Rt1061Dbi *s, uint8_t command)
++{
++    s->command = command;
++    s->received = 0;
++
++    switch (command) {
++    case DCS_RESET:
++        rt1061_dbi_reset_panel(s);
++        break;
++    case DCS_SLEEP_IN:
++    case DCS_SLEEP_OUT:
++        s->sleeping = command == DCS_SLEEP_IN;
++        s->dirty = true;
++        break;
++    case DCS_DISPLAY_OFF:
++    case DCS_DISPLAY_ON:
++        s->display_on = command == DCS_DISPLAY_ON;
++        s->dirty = true;
++        break;
++    case DCS_WRITE:
++        s->pos[0] = s->start[0];
++        s->pos[1] = s->start[1];
++        break;
++    }
++}
++
++static void rt1061_dbi_pixel(Rt1061Dbi *s, uint16_t value)
++{
++    unsigned int x = s->pos[0];
++    unsigned int y = s->pos[1];
++    unsigned int r = extract32(value, 11, 5) * 255 / 31;
++    unsigned int g = extract32(value, 5, 6) * 255 / 63;
++    unsigned int b = extract32(value, 0, 5) * 255 / 31;
++
++    if (s->madctl & BIT(5)) {
++        x = s->pos[1];
++        y = s->pos[0];
++    }
++    if (x < PANEL_WIDTH && y < PANEL_HEIGHT) {
++        if (s->madctl & BIT(6)) {
++            x = PANEL_WIDTH - 1 - x;
++        }
++        if (s->madctl & BIT(7)) {
++            y = PANEL_HEIGHT - 1 - y;
++        }
++        if (s->madctl & BIT(3)) {
++            unsigned int red = r;
++
++            r = b;
++            b = red;
++        }
++        /* The panel is mounted a quarter turn from its native scan order. */
++        s->pixels[(PANEL_WIDTH - 1 - x) * LCD_WIDTH + y] =
++            (r << 16) | (g << 8) | b;
++        s->dirty = true;
++    }
++
++    if (s->pos[0] >= s->end[0]) {
++        s->pos[0] = s->start[0];
++        s->pos[1] = s->pos[1] >= s->end[1] ? s->start[1] : s->pos[1] + 1;
++    } else {
++        s->pos[0]++;
++    }
++}
++
++static void rt1061_dbi_parameter(Rt1061Dbi *s, uint8_t value)
++{
++    if (s->received >= sizeof(s->parameters)) {
++        return;
++    }
++    s->parameters[s->received++] = value;
++    switch (s->command) {
++    case DCS_COLUMNS:
++    case DCS_ROWS:
++        if (s->received == 4) {
++            unsigned int axis = s->command == DCS_ROWS;
++
++            s->start[axis] = (s->parameters[0] << 8) | s->parameters[1];
++            s->end[axis] = (s->parameters[2] << 8) | s->parameters[3];
++        }
++        break;
++    case DCS_MADCTL:
++        if (s->received == 1) {
++            s->madctl = value;
++        }
++        break;
++    }
++}
++
++static uint64_t rt1061_dbi_lcd_read(void *opaque, hwaddr offset, unsigned size)
++{
++    return 0;
++}
++
++static void rt1061_dbi_lcd_write(void *opaque, hwaddr offset, uint64_t value,
++                                  unsigned size)
++{
++    Rt1061Dbi *s = opaque;
++    bool pixels = s->command == DCS_WRITE || s->command == DCS_WRITE_NEXT;
++    bool wide = s->regs[SEMC_DBI_CR0 / 4] & SEMC_DBI_DATA;
++
++    if (!(s->regs[SEMC_BR7 / 4] & BIT(0)) || (s->regs[SEMC_MCR / 4] & BIT(1))) {
++        return;
++    }
++    if (offset & PANEL_COMMAND) {
++        rt1061_dbi_command(s, value);
++        return;
++    }
++    if (pixels && wide && size >= 2) {
++        s->received = 0;
++        for (unsigned int i = 0; i < size; i += 2) {
++            rt1061_dbi_pixel(s, value >> (8 * i));
++        }
++        return;
++    }
++    for (unsigned int i = 0; i < size; i++) {
++        uint8_t byte = value >> (8 * i);
++
++        if (pixels) {
++            if (s->received) {
++                rt1061_dbi_pixel(s, (s->parameters[0] << 8) | byte);
++                s->received = 0;
++            } else {
++                s->parameters[0] = byte;
++                s->received = 1;
++            }
++        } else {
++            rt1061_dbi_parameter(s, byte);
++        }
++    }
++}
++
++static const MemoryRegionOps rt1061_dbi_lcd_ops = {
++    .read = rt1061_dbi_lcd_read,
++    .write = rt1061_dbi_lcd_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static uint64_t rt1061_dbi_reg_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Rt1061Dbi *s = opaque;
++
++    return offset == SEMC_STS0 ? BIT(0) : s->regs[offset / 4];
++}
++
++static void rt1061_dbi_reg_write(void *opaque, hwaddr offset, uint64_t value,
++                                  unsigned size)
++{
++    Rt1061Dbi *s = opaque;
++
++    if (offset != SEMC_STS0) {
++        s->regs[offset / 4] = offset == SEMC_MCR ? value & ~BIT(0) : value;
++    }
++}
++
++static const MemoryRegionOps rt1061_dbi_reg_ops = {
++    .read = rt1061_dbi_reg_read,
++    .write = rt1061_dbi_reg_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void rt1061_dbi_invalidate(void *opaque)
++{
++    RT1061_DBI(opaque)->dirty = true;
++}
++
++static void rt1061_dbi_update(void *opaque)
++{
++    Rt1061Dbi *s = opaque;
++    DisplaySurface *surface = qemu_console_surface(s->console);
++    uint8_t *dest;
++
++    if (!s->dirty) {
++        return;
++    }
++    dest = surface_data(surface);
++    for (int y = 0; y < LCD_HEIGHT; y++) {
++        if (s->display_on && !s->sleeping) {
++            memcpy(dest, &s->pixels[y * LCD_WIDTH],
++                   LCD_WIDTH * sizeof(uint32_t));
++        } else {
++            memset(dest, 0, LCD_WIDTH * sizeof(uint32_t));
++        }
++        dest += surface_stride(surface);
++    }
++    s->dirty = false;
++    dpy_gfx_update(s->console, 0, 0, LCD_WIDTH, LCD_HEIGHT);
++}
++
++static const GraphicHwOps rt1061_dbi_graphics = {
++    .invalidate = rt1061_dbi_invalidate,
++    .gfx_update = rt1061_dbi_update,
++};
++
++static void rt1061_dbi_reset(DeviceState *dev)
++{
++    Rt1061Dbi *s = RT1061_DBI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    rt1061_dbi_reset_panel(s);
++}
++
++static void rt1061_dbi_realize(DeviceState *dev, Error **errp)
++{
++    Rt1061Dbi *s = RT1061_DBI(dev);
++    SysBusDevice *bus = SYS_BUS_DEVICE(dev);
++
++    memory_region_init_io(&s->regs_mmio, OBJECT(s), &rt1061_dbi_reg_ops, s,
++                          "semc-registers", sizeof(s->regs));
++    memory_region_init_io(&s->lcd_mmio, OBJECT(s), &rt1061_dbi_lcd_ops, s,
++                          "semc-lcd", MiB);
++    sysbus_init_mmio(bus, &s->regs_mmio);
++    sysbus_init_mmio(bus, &s->lcd_mmio);
++    s->console = graphic_console_init(dev, 0, &rt1061_dbi_graphics, s);
++    qemu_console_resize(s->console, LCD_WIDTH, LCD_HEIGHT);
++}
++
++static void rt1061_dbi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "i.MX RT1061 SEMC DBI and parallel LCD";
++    dc->realize = rt1061_dbi_realize;
++    device_class_set_legacy_reset(dc, rt1061_dbi_reset);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo rt1061_dbi_info = {
++    .name = TYPE_RT1061_DBI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Rt1061Dbi),
++    .class_init = rt1061_dbi_class_init,
++};
++
++static void rt1061_dbi_register(void)
++{
++    type_register_static(&rt1061_dbi_info);
++}
++
++type_init(rt1061_dbi_register)
+-- 
+2.54.0 (Apple Git-157)
+

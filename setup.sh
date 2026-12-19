@@ -23,15 +23,16 @@ if [ ! -e "$src/.git" ]; then
         https://gitlab.com/qemu-project/qemu.git "$src"
 fi
 
-# The diamond3 machine lives on top of the clone as the patch stack in
-# patches/. They are applied directly into the tree (not via submodule
-# commits) so they stay the single source of truth, like the t33 series.
+# The machines live on top of the clone as the patch stack in
+# patches/<dir>/, one directory per board after common/, in name order.
+# They are applied directly into the tree (not via submodule commits) so
+# they stay the single source of truth, like the t33 series.
 if [ ! -f "$src/hw/arm/flintstone.c" ]; then
     echo "--- Applying patches ---"
     # One at a time: a single `git apply a.patch b.patch` checks every
     # patch against the base tree, so later patches can't touch files
     # that earlier ones create.
-    for p in "$script_path"/patches/*.patch; do
+    for p in "$script_path"/patches/*/*.patch; do
         git -C "$src" apply "$p"
     done
 fi

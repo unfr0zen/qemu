@@ -1,0 +1,220 @@
+From 3b4265a64122e2b847c7941bc46dcdc39332bff4 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 13/21] hw/misc: i.MX6 MMDC
+
+The MMDC registers the kernel and U-Boot use: MAPSR.PSS following the
+power-saving request, the suspend code's self-refresh handshake, and the
+LPDDR2 configuration the i.MX6UL boot path reads.
+---
+ hw/misc/imx6_mmdc.c | 151 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/imx6_mmdc.h |  26 ++++++++
+ hw/misc/meson.build |   1 +
+ 3 files changed, 178 insertions(+)
+ create mode 100644 hw/misc/imx6_mmdc.c
+ create mode 100644 hw/misc/imx6_mmdc.h
+
+diff --git a/hw/misc/imx6_mmdc.c b/hw/misc/imx6_mmdc.c
+new file mode 100644
+index 0000000..e9dbe23
+--- /dev/null
++++ b/hw/misc/imx6_mmdc.c
+@@ -0,0 +1,151 @@
++/*
++ * i.MX6 MMDC emulation — a stub that answers the probe.
++ *
++ * The 4.1.15 imx-mmdc driver maps the block, reads MDMISC for the DDR
++ * type, then enables the automatic power saving: it clears PSD (bit 0)
++ * in MAPSR and spins until PSS (bit 4) sets — the hardware asserts the
++ * status once the core is allowed to enter its counter-based power save.
++ * Reads-as-zero left PSS clear, the poll timed out and the probe failed:
++ *
++ *   imx_mmdc_probe: failed to enable automatic power saving
++ *   imx-mmdc: probe of 21b0000.mmdc failed with error -16
++ *
++ * The stub makes PSS follow the hardware: 1 whenever power saving is
++ * enabled (PSD clear), 0 while the driver disables it. Everything else is
++ * a plain register file.
++ *
++ * The suspend code (suspend-imx6.S) puts the DDR in self-refresh by setting
++ * DVFS (bit 21) and spinning until DVACK (bit 25) sets, then clears DVFS
++ * and waits for DVACK to clear on resume; DVACK follows DVFS. On resume it
++ * also starts a ZQ calibration (MPZQHWCTRL.ZQ_HW_FOR) and a read FIFO reset
++ * (MPDGCTRL0.RST_RD_FIFO) and polls each bit until the hardware clears it:
++ * both complete at once.
++ *
++ * Driver: arch/arm/mach-imx/mmdc.c v4.1 (MMDC_MAPSR 0x404, PSD bit 0,
++ * PSS bit 4), i.MX6SX Reference Manual ch. 47.
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/imx6_mmdc.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define MMDC_MDMISC     0x018
++#define MMDC_MDSCR      0x01c
++#define MDSCR_CON_REQ   BIT(15)
++#define MDSCR_CON_ACK   BIT(14)
++#define MDSCR_MRR_ACK   BIT(10)
++#define MMDC_MAPSR      0x404
++#define BP_MAPSR_PSD    0       /* power saving disable (RW) */
++#define BP_MAPSR_PSS    4       /* power saving status (RO, follows !PSD) */
++#define BP_MAPSR_DVFS   21      /* self-refresh request (RW) */
++#define BP_MAPSR_DVACK  25      /* self-refresh ack (RO, follows DVFS) */
++#define MMDC_MPZQHWCTRL 0x800
++#define BP_ZQ_HW_FOR    16      /* force ZQ calibration (self-clearing) */
++#define MMDC_MPDGCTRL0  0x83c
++#define BP_RST_RD_FIFO  31      /* read FIFO reset (self-clearing) */
++
++static uint64_t imx6_mmdc_read(void *opaque, hwaddr off, unsigned size)
++{
++    Imx6MmdcState *s = IMX6_MMDC(opaque);
++    uint32_t val;
++
++    if (off < sizeof(s->regs)) {
++        val = s->regs[off / 4];
++    } else {
++        val = 0;
++    }
++    if (off / 4 == MMDC_MAPSR / 4) {
++        val = deposit32(val, BP_MAPSR_PSS, 1,
++                        !extract32(val, BP_MAPSR_PSD, 1));
++        val = deposit32(val, BP_MAPSR_DVACK, 1,
++                        extract32(val, BP_MAPSR_DVFS, 1));
++    }
++    return extract32(val, (off % 4) * 8, size * 8);
++}
++
++static void imx6_mmdc_write(void *opaque, hwaddr off, uint64_t val,
++                            unsigned size)
++{
++    Imx6MmdcState *s = IMX6_MMDC(opaque);
++    unsigned shift = (off % 4) * 8;
++
++    off &= ~(hwaddr)3;
++    if (off >= sizeof(s->regs)) {
++        return;
++    }
++    val = deposit32(s->regs[off / 4], shift, size * 8, val);
++
++    if (off == MMDC_MDSCR) {
++        /* Configuration and LPDDR2 mode-register reads complete at once. */
++        val &= ~(MDSCR_CON_ACK | MDSCR_MRR_ACK);
++        if (val & MDSCR_CON_REQ) {
++            val |= MDSCR_CON_ACK;
++            if (((val >> 4) & 7) == 6) {
++                val |= MDSCR_MRR_ACK;
++            }
++        }
++    } else if (off == MMDC_MPZQHWCTRL) {
++        val = deposit32(val, BP_ZQ_HW_FOR, 1, 0);
++    } else if (off == MMDC_MPDGCTRL0) {
++        val = deposit32(val, BP_RST_RD_FIFO, 1, 0);
++    }
++    s->regs[off / 4] = val;
++}
++
++static const MemoryRegionOps imx6_mmdc_ops = {
++    .read = imx6_mmdc_read,
++    .write = imx6_mmdc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++};
++
++static void imx6_mmdc_realize(DeviceState *dev, Error **errp)
++{
++    Imx6MmdcState *s = IMX6_MMDC(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &imx6_mmdc_ops, s,
++                          TYPE_IMX6_MMDC, IMX6_MMDC_REG_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++}
++
++static const VMStateDescription imx6_mmdc_vmstate = {
++    .name = TYPE_IMX6_MMDC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, Imx6MmdcState, IMX6_MMDC_REG_SIZE / 4),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void imx6_mmdc_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = imx6_mmdc_realize;
++    dc->vmsd = &imx6_mmdc_vmstate;
++    dc->desc = "i.MX6 MMDC (probe stub)";
++}
++
++static const TypeInfo imx6_mmdc_info = {
++    .name = TYPE_IMX6_MMDC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Imx6MmdcState),
++    .class_init = imx6_mmdc_class_init,
++};
++
++static void imx6_mmdc_register_types(void)
++{
++    type_register_static(&imx6_mmdc_info);
++}
++
++type_init(imx6_mmdc_register_types)
+diff --git a/hw/misc/imx6_mmdc.h b/hw/misc/imx6_mmdc.h
+new file mode 100644
+index 0000000..12b31e8
+--- /dev/null
++++ b/hw/misc/imx6_mmdc.h
+@@ -0,0 +1,26 @@
++/*
++ * i.MX6 MMDC emulation — a stub, see imx6_mmdc.c.
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_MISC_IMX6_MMDC_H
++#define HW_MISC_IMX6_MMDC_H
++
++#include "qom/object.h"
++#include "hw/core/sysbus.h"
++
++#define TYPE_IMX6_MMDC "imx6.mmdc"
++OBJECT_DECLARE_SIMPLE_TYPE(Imx6MmdcState, IMX6_MMDC)
++
++#define IMX6_MMDC_REG_SIZE  0x4000
++
++struct Imx6MmdcState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t regs[IMX6_MMDC_REG_SIZE / 4];
++};
++
++#endif /* HW_MISC_IMX6_MMDC_H */
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 6b309cc..06bd282 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -70,6 +70,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+   'imx7_snvs.c',
+   'imx_ccm.c',
+   'imx_gpmi_nand.c',
++  'imx6_mmdc.c',
+   'imx6_sdma.c',
+   'imx_rngc.c',
+ ))
+-- 
+2.54.0 (Apple Git-157)
+

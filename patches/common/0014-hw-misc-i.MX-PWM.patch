@@ -1,0 +1,275 @@
+From 32aa2c98cd90b60dab1497b9585a4103bef29295 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 14/21] hw/misc: i.MX PWM
+
+The i.MX PWM block, with its output period and duty exposed so a board
+can drive a piezo from it.
+---
+ hw/misc/imx_pwm.c         | 204 ++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build       |   1 +
+ include/hw/misc/imx_pwm.h |  29 ++++++
+ 3 files changed, 234 insertions(+)
+ create mode 100644 hw/misc/imx_pwm.c
+ create mode 100644 include/hw/misc/imx_pwm.h
+
+diff --git a/hw/misc/imx_pwm.c b/hw/misc/imx_pwm.c
+new file mode 100644
+index 0000000..533cadf
+--- /dev/null
++++ b/hw/misc/imx_pwm.c
+@@ -0,0 +1,204 @@
++/*
++ * i.MX PWM — the i.MX27-style block of the i.MX6 (PWM1-4 at 0x02080000).
++ *
++ * The Nest Display-3.4 drives its piezo from PWM1 through the kernel's
++ * pwm-beeper: a click is a 2 kHz square wave for 3 ms (product.config's
++ * clickfrequency and clickduration). The model keeps the registers the
++ * 4.1 pwm-imx driver programs (its v2 path) and reports what the pin does:
++ * the output's frequency in Hz on the "tone" line, 0 while it is still,
++ * so the board can make the sound outside the guest.
++ *
++ * The sample FIFO takes each PWMSAR write at once, so it always reads
++ * empty (FIFOAV 0, FE set) and the driver never waits for a slot; a
++ * software reset (PWMCR.SWR) completes before the next read. The counter
++ * isn't run and no interrupt is raised: nothing on this board uses them.
++ *
++ * Drivers/dt: drivers/pwm/pwm-imx.c v4.1 (MX3_PWM*), drivers/input/misc/
++ * pwm-beeper.c, arch/arm/boot/dts/imx6sx.dtsi (pwm@02080000).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/imx_pwm.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define PWMCR   0x00
++#define PWMSR   0x04
++#define PWMIR   0x08
++#define PWMSAR  0x0c
++#define PWMPR   0x10
++#define PWMCNR  0x14
++
++#define PWMCR_EN            BIT(0)
++#define PWMCR_SWR           BIT(3)
++#define PWMCR_PRESCALER(cr) (((cr) >> 4) & 0xfff)
++#define PWMCR_CLKSRC(cr)    (((cr) >> 16) & 3)
++
++#define PWMSR_FE            BIT(3)
++#define PWMSR_W1C           (0x78)      /* FE, ROV, CMP, FWE */
++
++static void imx_pwm_update(IMXPWMState *s)
++{
++    uint32_t period = (s->pr & 0xffff) + 2;
++    int hz = 0;
++
++    /*
++     * Running from a clock (CLKSRC 0 is "off") with a duty cycle that
++     * leaves both levels on the pin: a square wave at clock /
++     * (prescaler + 1) / (period + 2).
++     */
++    if ((s->cr & PWMCR_EN) && PWMCR_CLKSRC(s->cr) && s->sar &&
++        s->sar < period) {
++        hz = s->clock_frequency / (PWMCR_PRESCALER(s->cr) + 1) / period;
++    }
++    if (hz != s->hz) {
++        s->hz = hz;
++        qemu_set_irq(s->tone, hz);
++    }
++}
++
++static void imx_pwm_soft_reset(IMXPWMState *s)
++{
++    s->cr = 0;
++    s->ir = 0;
++    s->sar = 0;
++    s->pr = 0xfffe;
++    s->sr = 0;
++}
++
++static uint64_t imx_pwm_read(void *opaque, hwaddr off, unsigned size)
++{
++    IMXPWMState *s = IMX_PWM(opaque);
++
++    switch (off) {
++    case PWMCR:
++        return s->cr;
++    case PWMSR:
++        return s->sr | PWMSR_FE;            /* FIFOAV 0: the FIFO is empty */
++    case PWMIR:
++        return s->ir;
++    case PWMSAR:
++        return s->sar;
++    case PWMPR:
++        return s->pr;
++    case PWMCNR:
++        return 0;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "imx.pwm: bad read at 0x%" HWADDR_PRIx
++                      "\n", off);
++        return 0;
++    }
++}
++
++static void imx_pwm_write(void *opaque, hwaddr off, uint64_t val,
++                          unsigned size)
++{
++    IMXPWMState *s = IMX_PWM(opaque);
++
++    switch (off) {
++    case PWMCR:
++        if (val & PWMCR_SWR) {
++            imx_pwm_soft_reset(s);          /* done before the next read */
++        } else {
++            s->cr = val & 0x0ffffff7;
++        }
++        break;
++    case PWMSR:
++        s->sr &= ~(val & PWMSR_W1C);
++        break;
++    case PWMIR:
++        s->ir = val & 7;
++        break;
++    case PWMSAR:
++        s->sar = val & 0xffff;
++        break;
++    case PWMPR:
++        s->pr = val & 0xffff;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "imx.pwm: bad write at 0x%" HWADDR_PRIx
++                      "\n", off);
++        return;
++    }
++    imx_pwm_update(s);
++}
++
++static const MemoryRegionOps imx_pwm_ops = {
++    .read = imx_pwm_read,
++    .write = imx_pwm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void imx_pwm_reset(DeviceState *dev)
++{
++    IMXPWMState *s = IMX_PWM(dev);
++
++    imx_pwm_soft_reset(s);
++    imx_pwm_update(s);
++}
++
++static void imx_pwm_init(Object *obj)
++{
++    IMXPWMState *s = IMX_PWM(obj);
++
++    memory_region_init_io(&s->iomem, obj, &imx_pwm_ops, s, TYPE_IMX_PWM,
++                          0x4000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->tone, "tone", 1);
++}
++
++static const VMStateDescription vmstate_imx_pwm = {
++    .name = TYPE_IMX_PWM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cr, IMXPWMState),
++        VMSTATE_UINT32(sr, IMXPWMState),
++        VMSTATE_UINT32(ir, IMXPWMState),
++        VMSTATE_UINT32(sar, IMXPWMState),
++        VMSTATE_UINT32(pr, IMXPWMState),
++        VMSTATE_INT32(hz, IMXPWMState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property imx_pwm_properties[] = {
++    /*
++     * What the PWM counts (the clock its CLKSRC selects): on this board
++     * the kernel's perclk, the 24 MHz oscillator.
++     */
++    DEFINE_PROP_UINT32("clock-frequency", IMXPWMState, clock_frequency,
++                       24000000),
++};
++
++static void imx_pwm_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    device_class_set_legacy_reset(dc, imx_pwm_reset);
++    device_class_set_props(dc, imx_pwm_properties);
++    dc->vmsd = &vmstate_imx_pwm;
++    dc->desc = "i.MX PWM";
++}
++
++static const TypeInfo imx_pwm_info = {
++    .name = TYPE_IMX_PWM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMXPWMState),
++    .instance_init = imx_pwm_init,
++    .class_init = imx_pwm_class_init,
++};
++
++static void imx_pwm_register_types(void)
++{
++    type_register_static(&imx_pwm_info);
++}
++
++type_init(imx_pwm_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 06bd282..22e09f6 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -72,6 +72,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+   'imx_gpmi_nand.c',
+   'imx6_mmdc.c',
+   'imx6_sdma.c',
++  'imx_pwm.c',
+   'imx_rngc.c',
+ ))
+ system_ss.add(when: 'CONFIG_MAX78000_AES', if_true: files('max78000_aes.c'))
+diff --git a/include/hw/misc/imx_pwm.h b/include/hw/misc/imx_pwm.h
+new file mode 100644
+index 0000000..8459c06
+--- /dev/null
++++ b/include/hw/misc/imx_pwm.h
+@@ -0,0 +1,29 @@
++/*
++ * i.MX PWM (the i.MX27-style block of the i.MX6), see imx_pwm.c.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_IMX_PWM_H
++#define HW_MISC_IMX_PWM_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_IMX_PWM "imx.pwm"
++OBJECT_DECLARE_SIMPLE_TYPE(IMXPWMState, IMX_PWM)
++
++struct IMXPWMState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq tone;              /* the output's frequency in Hz, 0 = still */
++    int32_t hz;
++
++    uint32_t cr, ir, sar, pr;
++    uint32_t sr;                /* the W1C status flags */
++
++    uint32_t clock_frequency;   /* the rate of the clock it counts */
++};
++
++#endif /* HW_MISC_IMX_PWM_H */
+-- 
+2.54.0 (Apple Git-157)
+

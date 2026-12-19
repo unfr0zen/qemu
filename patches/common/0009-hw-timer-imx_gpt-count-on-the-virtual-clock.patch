@@ -1,0 +1,257 @@
+From 0b9e5190ca5fb7d4e02070b6d07d60bece6c95a1 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 09/21] hw/timer: imx_gpt: count on the virtual clock
+
+Derive the counter from QEMU_CLOCK_VIRTUAL instead of a ptimer so it
+stays consistent with icount, and the RT1061's 24 MHz prescaler.
+---
+ hw/timer/imx_gpt.c         | 97 ++++++++++++++++++++++++++++++++------
+ include/hw/timer/imx_gpt.h |  3 ++
+ 2 files changed, 85 insertions(+), 15 deletions(-)
+
+diff --git a/hw/timer/imx_gpt.c b/hw/timer/imx_gpt.c
+index 168cadc..2788717 100644
+--- a/hw/timer/imx_gpt.c
++++ b/hw/timer/imx_gpt.c
+@@ -18,6 +18,7 @@
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "trace.h"
+ 
+ static const char *imx_gpt_reg_name(uint32_t reg)
+@@ -50,8 +51,8 @@ static const char *imx_gpt_reg_name(uint32_t reg)
+ 
+ static const VMStateDescription vmstate_imx_timer_gpt = {
+     .name = TYPE_IMX_GPT,
+-    .version_id = 3,
+-    .minimum_version_id = 3,
++    .version_id = 4,
++    .minimum_version_id = 4,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(cr, IMXGPTState),
+         VMSTATE_UINT32(pr, IMXGPTState),
+@@ -63,6 +64,7 @@ static const VMStateDescription vmstate_imx_timer_gpt = {
+         VMSTATE_UINT32(icr1, IMXGPTState),
+         VMSTATE_UINT32(icr2, IMXGPTState),
+         VMSTATE_UINT32(cnt, IMXGPTState),
++        VMSTATE_INT64(zero_ns, IMXGPTState),
+         VMSTATE_UINT32(next_timeout, IMXGPTState),
+         VMSTATE_UINT32(next_int, IMXGPTState),
+         VMSTATE_UINT32(freq, IMXGPTState),
+@@ -137,13 +139,23 @@ static const IMXClk imx8mp_gpt_clocks[] = {
+     CLK_NONE,      /* 111 not defined */
+ };
+ 
++#define GPT_CR_EN_24M BIT(10)
++
+ /* Must be called from within ptimer_transaction_begin/commit block */
+ static void imx_gpt_set_freq(IMXGPTState *s)
+ {
+     uint32_t clksrc = extract32(s->cr, GPT_CR_CLKSRC_SHIFT, 3);
+ 
+-    s->freq = imx_ccm_get_clock_frequency(s->ccm,
+-                                          s->clocks[clksrc]) / (1 + s->pr);
++    IMXClk clock = s->clocks[clksrc];
++    unsigned int divisor = 1 + extract32(s->pr, 0, 12);
++
++    if (s->has_24m_prescaler && clock == CLK_HIGH) {
++        divisor *= 1 + extract32(s->pr, 12, 4);
++        if (!(s->cr & GPT_CR_EN_24M)) {
++            clock = CLK_NONE;
++        }
++    }
++    s->freq = imx_ccm_get_clock_frequency(s->ccm, clock) / divisor;
+ 
+     trace_imx_gpt_set_freq(clksrc, s->freq);
+ 
+@@ -161,9 +173,36 @@ static void imx_gpt_update_int(IMXGPTState *s)
+     }
+ }
+ 
++/*
++ * The counter runs on the virtual clock from when it was last zero, the
++ * ptimer only timing the next compare: read from the ptimer alone the
++ * count stops at a timeout until its callback runs, and all the time
++ * QEMU stalls between (a device model holding the BQL through a long
++ * operation, as a software GPU does over a draw) was lost to the guest.
++ */
++static void imx_gpt_zero_count(IMXGPTState *s)
++{
++    s->cnt = 0;
++    s->zero_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* Keeps the count where it is as the frequency changes or it resumes. */
++static void imx_gpt_rebase_count(IMXGPTState *s)
++{
++    if (s->freq) {
++        s->zero_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
++            muldiv64(s->cnt, NANOSECONDS_PER_SECOND, s->freq);
++    }
++}
++
+ static uint32_t imx_gpt_update_count(IMXGPTState *s)
+ {
+-    s->cnt = s->next_timeout - (uint32_t)ptimer_get_count(s->timer);
++    if (s->freq && (s->cr & GPT_CR_EN)) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++        s->cnt = (uint32_t)muldiv64(now - s->zero_ns, s->freq,
++                                    NANOSECONDS_PER_SECOND);
++    }
+ 
+     return s->cnt;
+ }
+@@ -195,17 +234,21 @@ static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
+ 
+     if (event) {
+         /*
+-         * This is an event (the ptimer reached 0 and stopped), and the
+-         * timer counter is now equal to s->next_timeout.
++         * This is an event (the ptimer reached 0 and stopped): the timer
++         * counter reached s->next_timeout, and may be past it by now.
+          */
+-        if (!(s->cr & GPT_CR_FRR) && (count == s->ocr1)) {
++        if (!(s->cr & GPT_CR_FRR) && (s->next_timeout == s->ocr1)) {
+             /* We are in restart mode and we crossed the compare channel 1
+-             * value. We need to reset the counter to 0.
++             * value. We need to reset the counter to 0, as of then.
+              */
+-            count = s->cnt = s->next_timeout = 0;
+-        } else if (count == GPT_TIMER_MAX) {
+-            /* We reached GPT_TIMER_MAX so we need to rollover */
+-            count = s->cnt = s->next_timeout = 0;
++            imx_gpt_zero_count(s);
++            s->zero_ns -= muldiv64(count - s->ocr1, NANOSECONDS_PER_SECOND,
++                                   s->freq);
++            count = imx_gpt_update_count(s);
++            s->next_timeout = 0;
++        } else if (s->next_timeout == GPT_TIMER_MAX) {
++            /* We reached GPT_TIMER_MAX: the count has rolled over. */
++            s->next_timeout = 0;
+         }
+     }
+ 
+@@ -349,6 +392,7 @@ static void imx_gpt_reset_common(IMXGPTState *s, bool is_soft_reset)
+     s->ocr3 = GPT_TIMER_MAX;
+     s->icr1 = 0;
+     s->icr2 = 0;
++    imx_gpt_zero_count(s);
+ 
+     s->next_timeout = GPT_TIMER_MAX;
+     s->next_int = 0;
+@@ -390,24 +434,32 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
+     case 0:
+         oldreg = s->cr;
+         s->cr = value & ~0x7c14;
++        if (s->has_24m_prescaler) {
++            s->cr |= value & GPT_CR_EN_24M;
++        }
+         if (s->cr & GPT_CR_SWR) { /* force reset */
+             /* handle the reset */
+             imx_gpt_soft_reset(DEVICE(s));
+         } else {
+             /* set our freq, as the source might have changed */
+             ptimer_transaction_begin(s->timer);
++            if (oldreg & GPT_CR_EN) {
++                imx_gpt_update_count(s);
++            }
+             imx_gpt_set_freq(s);
++            imx_gpt_rebase_count(s);
+ 
+             if ((oldreg ^ s->cr) & GPT_CR_EN) {
+                 if (s->cr & GPT_CR_EN) {
+                     if (s->cr & GPT_CR_ENMOD) {
+                         s->next_timeout = GPT_TIMER_MAX;
++                        imx_gpt_zero_count(s);
+                         ptimer_set_count(s->timer, GPT_TIMER_MAX);
+                         imx_gpt_compute_next_timeout(s, false);
+                     }
+                     ptimer_run(s->timer, 1);
+                 } else {
+-                    /* stop timer */
++                    /* stop timer, the count held where it is */
+                     ptimer_stop(s->timer);
+                 }
+             }
+@@ -416,9 +468,11 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
+         break;
+ 
+     case 1: /* Prescaler */
+-        s->pr = value & 0xfff;
++        s->pr = value & (s->has_24m_prescaler ? 0xffff : 0xfff);
+         ptimer_transaction_begin(s->timer);
++        imx_gpt_update_count(s);
+         imx_gpt_set_freq(s);
++        imx_gpt_rebase_count(s);
+         ptimer_transaction_commit(s->timer);
+         break;
+ 
+@@ -444,6 +498,7 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
+         /* In non-freerun mode, reset count when this register is written */
+         if (!(s->cr & GPT_CR_FRR)) {
+             s->next_timeout = GPT_TIMER_MAX;
++            imx_gpt_zero_count(s);
+             ptimer_set_limit(s->timer, GPT_TIMER_MAX, 1);
+         }
+ 
+@@ -608,6 +663,17 @@ static const TypeInfo imx8mp_gpt_info = {
+     .instance_init = imx8mp_gpt_init,
+ };
+ 
++static void imxrt1061_gpt_init(Object *obj)
++{
++    IMX_GPT(obj)->has_24m_prescaler = true;
++}
++
++static const TypeInfo imxrt1061_gpt_info = {
++    .name = TYPE_IMXRT1061_GPT,
++    .parent = TYPE_IMX7_GPT,
++    .instance_init = imxrt1061_gpt_init,
++};
++
+ static void imx_gpt_register_types(void)
+ {
+     type_register_static(&imx25_gpt_info);
+@@ -616,6 +682,7 @@ static void imx_gpt_register_types(void)
+     type_register_static(&imx6ul_gpt_info);
+     type_register_static(&imx7_gpt_info);
+     type_register_static(&imx8mp_gpt_info);
++    type_register_static(&imxrt1061_gpt_info);
+ }
+ 
+ type_init(imx_gpt_register_types)
+diff --git a/include/hw/timer/imx_gpt.h b/include/hw/timer/imx_gpt.h
+index 7f0d55b..9b91595 100644
+--- a/include/hw/timer/imx_gpt.h
++++ b/include/hw/timer/imx_gpt.h
+@@ -81,6 +81,7 @@
+ #define TYPE_IMX6UL_GPT "imx6ul.gpt"
+ #define TYPE_IMX7_GPT "imx7.gpt"
+ #define TYPE_IMX8MP_GPT "imx8mp.gpt"
++#define TYPE_IMXRT1061_GPT "imxrt1061.gpt"
+ 
+ #define TYPE_IMX_GPT TYPE_IMX25_GPT
+ 
+@@ -107,6 +108,7 @@ struct IMXGPTState {
+     uint32_t icr1;
+     uint32_t icr2;
+     uint32_t cnt;
++    int64_t zero_ns;
+ 
+     uint32_t next_timeout;
+     uint32_t next_int;
+@@ -116,6 +118,7 @@ struct IMXGPTState {
+     qemu_irq irq;
+ 
+     const IMXClk *clocks;
++    bool has_24m_prescaler;
+ };
+ 
+ #endif /* IMX_GPT_H */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,292 @@
+From 78e434c226b97f472ae3f6f656daafd157b44b03 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 16/20] hw/display: Renesas R61529A1 panel
+
+The Renesas R61529A1 panel driven through the RFBI.
+---
+ MAINTAINERS                   |   6 ++
+ hw/display/meson.build        |   1 +
+ hw/display/r61529a1.c         | 192 ++++++++++++++++++++++++++++++++++
+ include/hw/display/r61529a1.h |  44 ++++++++
+ 4 files changed, 243 insertions(+)
+ create mode 100644 hw/display/r61529a1.c
+ create mode 100644 include/hw/display/r61529a1.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 426cac2..9384fdc 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -896,6 +896,12 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/misc/imx6sx_tempmon.c
+ 
++Nest Learning Thermostat (2nd gen) / AM3703
++L: qemu-arm@nongnu.org
++S: Orphan
++F: hw/display/r61529a1.c
++F: include/hw/display/r61529a1.h
++
+ MCIMX6UL EVK / i.MX6ul
+ M: Peter Maydell <peter.maydell@linaro.org>
+ R: Jean-Christophe Dubois <jcd@tribudubois.net>
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 074a4be..8cb595f 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -153,3 +153,4 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ modules += { 'hw-display': hw_display_modules }
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3_dss.c'))
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('lm3530.c'))
++system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('r61529a1.c'))
+diff --git a/hw/display/r61529a1.c b/hw/display/r61529a1.c
+new file mode 100644
+index 0000000..e1f302d
+--- /dev/null
++++ b/hw/display/r61529a1.c
+@@ -0,0 +1,192 @@
++/*
++ * Renesas R61529A1 display controller on a MIPI DBI type B bus
++ *
++ * The panel of the Display-2.11 and later gen 2 boards that read LCD_ID
++ * low, behind the OMAP3's RFBI. The host writes commands and their
++ * parameters, reads the device code back, and streams pixels into the
++ * controller's frame memory after Write Memory Start (2Ch) or Write
++ * Memory Continue (3Ch), through the window Set Column Address (2Ah) and
++ * Set Page Address (2Bh) last set. The frame memory is what the panel
++ * shows; the display subsystem draws it. The manufacturer commands
++ * (power, gamma, timing) are accepted and ignored.
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/display/r61529a1.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define CMD_SOFT_RESET          0x01
++#define CMD_DISPLAY_OFF         0x28
++#define CMD_DISPLAY_ON          0x29
++#define CMD_COLUMN_ADDRESS      0x2a
++#define CMD_PAGE_ADDRESS        0x2b
++#define CMD_WRITE_MEMORY        0x2c
++#define CMD_READ_MEMORY         0x2e
++#define CMD_WRITE_CONTINUE      0x3c
++#define CMD_DEVICE_CODE         0xbf
++
++/* Device Code Read: a dummy byte, then the MIPI Alliance code and 1529h. */
++static const uint8_t device_code[] = { 0x00, 0x01, 0x22, 0x15, 0x29 };
++
++static void r61529a1_reset_state(R61529A1State *s)
++{
++    s->command = 0;
++    s->nparams = 0;
++    s->start_column = 0;
++    s->end_column = R61529A1_COLUMNS - 1;
++    s->start_page = 0;
++    s->end_page = R61529A1_PAGES - 1;
++    s->column = 0;
++    s->page = 0;
++    s->display_on = false;
++    s->read_len = 0;
++    s->read_pos = 0;
++}
++
++static void r61529a1_set_read(R61529A1State *s, const uint8_t *data,
++                              uint32_t len)
++{
++    memcpy(s->read, data, len);
++    s->read_len = len;
++    s->read_pos = 0;
++}
++
++void r61529a1_command(R61529A1State *s, uint16_t value)
++{
++    s->command = value;
++    s->nparams = 0;
++    s->read_len = 0;
++
++    switch (s->command) {
++    case CMD_SOFT_RESET:
++        r61529a1_reset_state(s);
++        break;
++    case CMD_DISPLAY_OFF:
++        s->display_on = false;
++        break;
++    case CMD_DISPLAY_ON:
++        s->display_on = true;
++        break;
++    case CMD_WRITE_MEMORY:
++        s->column = s->start_column;
++        s->page = s->start_page;
++        break;
++    case CMD_READ_MEMORY: {
++        uint32_t rgb = s->memory[s->page * R61529A1_COLUMNS + s->column];
++        uint8_t pixel[] = { 0x00, rgb >> 16, rgb >> 8, rgb };
++
++        r61529a1_set_read(s, pixel, sizeof(pixel));
++        break;
++    }
++    case CMD_DEVICE_CODE:
++        r61529a1_set_read(s, device_code, sizeof(device_code));
++        break;
++    }
++}
++
++void r61529a1_param(R61529A1State *s, uint16_t value)
++{
++    uint16_t start, end;
++
++    if (s->nparams < R61529A1_PARAMS) {
++        s->params[s->nparams] = value;
++    }
++    if (++s->nparams != R61529A1_PARAMS) {
++        return;
++    }
++    start = s->params[0] << 8 | s->params[1];
++    end = s->params[2] << 8 | s->params[3];
++    switch (s->command) {
++    case CMD_COLUMN_ADDRESS:
++        s->end_column = MIN(end, R61529A1_COLUMNS - 1);
++        s->start_column = MIN(start, s->end_column);
++        break;
++    case CMD_PAGE_ADDRESS:
++        s->end_page = MIN(end, R61529A1_PAGES - 1);
++        s->start_page = MIN(start, s->end_page);
++        break;
++    }
++}
++
++uint8_t r61529a1_read(R61529A1State *s)
++{
++    if (s->read_pos >= s->read_len) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "r61529a1: read past command %02x's data\n", s->command);
++        return 0;
++    }
++    return s->read[s->read_pos++];
++}
++
++void r61529a1_write_pixel(R61529A1State *s, uint32_t rgb)
++{
++    s->memory[s->page * R61529A1_COLUMNS + s->column] = rgb;
++    if (++s->column > s->end_column) {
++        s->column = s->start_column;
++        if (++s->page > s->end_page) {
++            s->page = s->start_page;
++        }
++    }
++}
++
++static void r61529a1_reset(DeviceState *dev)
++{
++    R61529A1State *s = R61529A1(dev);
++
++    r61529a1_reset_state(s);
++    memset(s->memory, 0, sizeof(s->memory));
++}
++
++static const VMStateDescription r61529a1_vmstate = {
++    .name = TYPE_R61529A1,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(command, R61529A1State),
++        VMSTATE_UINT32(nparams, R61529A1State),
++        VMSTATE_UINT8_ARRAY(params, R61529A1State, R61529A1_PARAMS),
++        VMSTATE_UINT16(start_column, R61529A1State),
++        VMSTATE_UINT16(end_column, R61529A1State),
++        VMSTATE_UINT16(start_page, R61529A1State),
++        VMSTATE_UINT16(end_page, R61529A1State),
++        VMSTATE_UINT16(column, R61529A1State),
++        VMSTATE_UINT16(page, R61529A1State),
++        VMSTATE_BOOL(display_on, R61529A1State),
++        VMSTATE_UINT8_ARRAY(read, R61529A1State, 8),
++        VMSTATE_UINT32(read_len, R61529A1State),
++        VMSTATE_UINT32(read_pos, R61529A1State),
++        VMSTATE_UINT32_ARRAY(memory, R61529A1State,
++                             R61529A1_COLUMNS * R61529A1_PAGES),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void r61529a1_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, r61529a1_reset);
++    dc->vmsd = &r61529a1_vmstate;
++    dc->desc = "Renesas R61529A1 DBI display controller";
++    dc->user_creatable = false;
++}
++
++static const TypeInfo r61529a1_info = {
++    .name = TYPE_R61529A1,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(R61529A1State),
++    .class_init = r61529a1_class_init,
++};
++
++static void r61529a1_register_types(void)
++{
++    type_register_static(&r61529a1_info);
++}
++
++type_init(r61529a1_register_types)
+diff --git a/include/hw/display/r61529a1.h b/include/hw/display/r61529a1.h
+new file mode 100644
+index 0000000..62b3651
+--- /dev/null
++++ b/include/hw/display/r61529a1.h
+@@ -0,0 +1,44 @@
++/*
++ * Renesas R61529A1 display controller on a MIPI DBI type B bus
++ *
++ * Copyright (c) 2026
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DISPLAY_R61529A1_H
++#define HW_DISPLAY_R61529A1_H
++
++#include "hw/core/qdev.h"
++#include "qom/object.h"
++
++#define TYPE_R61529A1 "r61529a1"
++OBJECT_DECLARE_SIMPLE_TYPE(R61529A1State, R61529A1)
++
++/* The controller's frame memory: 320 columns by 480 pages. */
++#define R61529A1_COLUMNS    320
++#define R61529A1_PAGES      480
++#define R61529A1_PARAMS     4
++
++struct R61529A1State {
++    DeviceState parent_obj;
++
++    uint8_t command;
++    uint32_t nparams;
++    uint8_t params[R61529A1_PARAMS];
++    uint16_t start_column, end_column, start_page, end_page;
++    uint16_t column, page;
++    bool display_on;
++    uint8_t read[8];
++    uint32_t read_len, read_pos;
++    uint32_t memory[R61529A1_COLUMNS * R61529A1_PAGES];
++};
++
++/* A command (the bus's D/CX low), a parameter, and a read cycle. */
++void r61529a1_command(R61529A1State *s, uint16_t value);
++void r61529a1_param(R61529A1State *s, uint16_t value);
++uint8_t r61529a1_read(R61529A1State *s);
++/* One pixel, as x8r8g8b8, of a frame memory write in progress. */
++void r61529a1_write_pixel(R61529A1State *s, uint32_t rgb);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

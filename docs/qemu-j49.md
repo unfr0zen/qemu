@@ -185,39 +185,33 @@ port 22) with the same login.
 
 ## Hardware model
 
-The machine is the second half of the series in `patches/`, one file
-per patch, applied after the diamond3's (0001–0036):
+The machine is `patches/j49/`, applied after `patches/common/` (the
+SDIO card: a voltage window, as MMC2 is 1.8 V, and function 0's space
+past the card's own for the WL1271's ELP control; the `em35x-ncp`
+radio):
 
-| Patches | Model |
+| Patch | Model |
 | --- | --- |
-| 0037–0039 | OMAP3 interrupt controller (INTCPS) |
-| 0040–0042 | GP timers 1–12 (and GPTIMER11's PWM frequency, for the piezo) and the 32 kHz sync counter |
-| 0043–0044 | PRCM (CM, PRM), control module, SDRC/SMS |
-| 0045–0048 | GPMC with an x16 MT29F2G16 NAND, its prefetch engine and BCH4 |
-| 0049–0051 | TPS65921: RTC, MADC (the battery on ADCIN0), interrupts, PWRON, power-off |
-| 0052–0054 | UARTs |
-| 0055–0057 | I2C controllers |
-| 0058–0060 | GPIO banks |
-| 0061–0062 | MPU watchdog (WDT2) |
-| 0063–0065 | MMCHS around the SDHCI core, with its system-DMA requests |
-| 0066 | SDIO card: a voltage window (MMC2 is 1.8 V), and function 0's space past the card's own for the chip (the WL1271's ELP control) |
-| 0067–0069 | McSPI, master mode, paced as the shift register is, with its DMA requests |
-| 0070–0072 | System DMA controller (SDMA) |
-| 0073–0074, 0124 | HS USB OTG peripheral and virtual USB host |
-| 0075–0078 | DSS (DISPC scanout, DSI) and the LM3530 backlight |
-| 0079–0080 | ADBS-A320 ring sensor |
-| 0081–0084 | WL1271 wifi chip |
-| 0085–0086 | The AM3703 (OMAP3630) SoC and its boot ROM |
-| 0087–0088 | `j49.board`: the button and the firmware's lines over a chardev |
-| 0089–0091 | The `j49` machine |
-| 0120 | Halfword GPIO revision reads for gpio-omap |
-| 0121 | GPMC READ0 resumes page data after NAND status polling |
-| 0122 | DISPC reset clock divisors |
-| 0123 | Selectable WL1271 firmware API version |
-| 0150–0151 | WL1271 RX tracing; RX batches of at most 7 frames |
-| 0187 | LCD_ID (GPIO 105): the panel of a Display-2.11 or later board, `-machine lcd-panel=` |
-| 0188 | RFBI and the Renesas R61529A1 panel, its frame memory on screen |
-| 0190 | The radio's nSSEL follows the pad `mcspi2_cs0`'s mux: McSPI2's chip select 0, or GPIO 181 |
+| 0001 | OMAP3 interrupt controller (INTCPS) |
+| 0002 | GP timers 1–12 (and GPTIMER11's PWM frequency, for the piezo) and the 32 kHz sync counter |
+| 0003 | PRCM (CM, PRM), control module, SDRC/SMS |
+| 0004 | GPMC with an x16 MT29F2G16 NAND, its prefetch engine and BCH4; READ0 resumes page data after NAND status polling |
+| 0005 | TPS65921: RTC, MADC (the battery on ADCIN0), interrupts, PWRON, power-off |
+| 0006 | UARTs |
+| 0007 | I2C controllers |
+| 0008 | GPIO banks, with halfword revision reads for gpio-omap |
+| 0009 | MPU watchdog (WDT2) |
+| 0010 | MMCHS around the SDHCI core, with its system-DMA requests |
+| 0011 | McSPI, master mode, paced as the shift register is, with its DMA requests |
+| 0012 | System DMA controller (SDMA) |
+| 0013 | HS USB OTG peripheral and virtual USB host |
+| 0014 | DSS (DISPC scanout with its reset clock divisors, DSI, RFBI) |
+| 0015 | LM3530 backlight |
+| 0016 | The Renesas R61529A1 panel behind the RFBI, its frame memory on screen |
+| 0017 | ADBS-A320 ring sensor |
+| 0018 | WL1271 wifi chip: selectable firmware API version, RX tracing, RX batches of at most 7 frames |
+| 0019 | The AM3703 (OMAP3630) SoC and its boot ROM |
+| 0020 | The `j49` and `diamond` machines; `j49.board`: the button and the firmware's lines over a chardev; LCD_ID (GPIO 105) selects the panel of a Display-2.11 or later board, `-machine lcd-panel=`; the radio's nSSEL follows the pad `mcspi2_cs0`'s mux: McSPI2's chip select 0, or GPIO 181 |
 
 ## Homebrew Linux
 

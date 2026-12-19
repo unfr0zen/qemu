@@ -1,0 +1,43 @@
+From a428e2a6d5fc33431ca64eda92745f5bfd9a9676 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 07/21] hw/i2c: imx_i2c: complete a NAKed byte with its
+ interrupt
+
+A byte the slave NAKs still completes the transfer and raises the
+interrupt; drivers wait for it before looking at RXAK.
+---
+ hw/i2c/imx_i2c.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/hw/i2c/imx_i2c.c b/hw/i2c/imx_i2c.c
+index 9b2d100..df93ab9 100644
+--- a/hw/i2c/imx_i2c.c
++++ b/hw/i2c/imx_i2c.c
+@@ -231,8 +231,14 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
+             if (s->address == ADDR_RESET) {
+                 if (i2c_start_transfer(s->bus, extract32(s->i2dr_write, 1, 7),
+                                        extract32(s->i2dr_write, 0, 1))) {
+-                    /* if non zero is returned, the address is not valid */
++                    /*
++                     * If non zero is returned, the address is not valid.
++                     * The byte still went out: the hardware flags the NAK
++                     * and completes the transfer, so the driver sees it
++                     * at once instead of timing out on the interrupt.
++                     */
+                     s->i2sr |= I2SR_RXAK;
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->address = s->i2dr_write;
+                     s->i2sr &= ~I2SR_RXAK;
+@@ -244,6 +250,7 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
+                     s->i2sr |= I2SR_RXAK;
+                     s->address = ADDR_RESET;
+                     i2c_end_transfer(s->bus);
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->i2sr &= ~I2SR_RXAK;
+                     imx_i2c_raise_interrupt(s);
+-- 
+2.54.0 (Apple Git-157)
+

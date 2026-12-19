@@ -74,7 +74,7 @@ class TokenBridge(Bridge):
                 rep_ep, rep_dir, status, payload = self.tokens.get(
                     timeout=self.timeout)
             except Empty:
-                raise BridgeError("no TOKEN reply; rebuild QEMU with patch 0105")
+                raise BridgeError("no TOKEN reply; rebuild QEMU with patches/common/0018 (cihdrc-udc)")
             if (rep_ep, rep_dir) != (ep, "IN" if direction else "OUT"):
                 raise BridgeError("out-of-order TOKEN reply")
             return status, bytes.fromhex(payload) if direction else int(payload)

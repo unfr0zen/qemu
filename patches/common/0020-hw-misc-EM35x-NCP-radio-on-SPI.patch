@@ -1,0 +1,568 @@
+From 8d83b954e17083b99153dabaa21cc66c4f6293c9 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 20/21] hw/misc: EM35x NCP radio on SPI
+
+The EM357 radio's SPI port: the SPI framing lives here, the NCP
+application behind a chardev. protocol=spip speaks EZSP-SPI for an
+EmberZNet NCP instead of ConnectIP.
+---
+ hw/misc/Kconfig             |   4 +
+ hw/misc/em35x_ncp.c         | 497 ++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build         |   1 +
+ include/hw/misc/em35x_ncp.h |  18 ++
+ 4 files changed, 520 insertions(+)
+ create mode 100644 hw/misc/em35x_ncp.c
+ create mode 100644 include/hw/misc/em35x_ncp.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index f4d4924..8c30b4c 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -263,3 +263,7 @@ config XLNX_VERSAL_TRNG
+     bool
+ 
+ source macio/Kconfig
++
++config EM35X_NCP
++    bool
++    depends on SSI
+diff --git a/hw/misc/em35x_ncp.c b/hw/misc/em35x_ncp.c
+new file mode 100644
+index 0000000..c025f25
+--- /dev/null
++++ b/hw/misc/em35x_ncp.c
+@@ -0,0 +1,497 @@
++/*
++ * Silicon Labs EM35x network co-processor, as a chardev.
++ *
++ * The Nest Display-3.4 carries an EM35x (802.15.4 / Thread radio, running
++ * Silicon Labs' ConnectIP "ip-modem-app") on ECSPI3, with its chip select
++ * on a GPIO and three more lines: nRESET and nWAKE from the SoC, nHOST_INT
++ * back to it.
++ *
++ * This device is the chip's SPI slave port as its firmware drives it
++ * (spi-protocol2-sc1.c in ip-modem-app): the reply to a transaction is laid
++ * out the moment nSSEL falls, which a model on the far side of a chardev
++ * could not do in time. The application behind the port (the management
++ * protocol, booting, sleeping) lives outside QEMU, in qemu/ui/em35x.py, and
++ * sees only the byte stream the SPI frames carry:
++ *
++ *   QEMU -> model, two bytes each:
++ *     'd' byte   a stream byte the host sent (the payload of its SPI frame)
++ *     's' level  nSSEL (0 = selected)
++ *     'r' level  nRESET (0 = held in reset)
++ *     'w' level  nWAKE (0 = wake request)
++ *   model -> QEMU, two bytes each:
++ *     'd' byte   a stream byte for the host (appended to the TX ring)
++ *     'a' level  the SPI port is up (1: the chip runs; 0: in reset, asleep
++ *                or absent, it answers 0xff and drops what it is sent)
++ *     'f' 0      drop the TX ring (the chip rebooted)
++ *     'z' 0      deep sleep, once the host has clocked out the TX ring
++ *
++ * A transaction clocks out 0xff (the preloaded data register), the header
++ * H = 0x31 (| 0x08 on the first transactions after a boot), the length L
++ * of the stream bytes that follow (up to 0xfe), and those bytes. At nSSEL
++ * rising the bytes that went out leave the ring, and the host's frame is
++ * parsed: up to 5 leading 0x00/0xff, a header with (h & 0xe1) == 0x20 and
++ * 0x10 set, a length, then its stream bytes. The port never reports busy
++ * (header bit 0x04): the model takes whatever arrives. nHOST_INT is low
++ * while the ring holds bytes and neither nSSEL nor nWAKE is asserted.
++ *
++ * Asleep, the port is off: nHOST_INT stays high, and the transaction that
++ * wakes the chip (any nSSEL edge) is lost, 0xff out and its MOSI dropped,
++ * so spi-server sends it again. A falling nWAKE wakes it too: the chip
++ * then holds nHOST_INT low until nWAKE rises, the host's cue that it is up.
++ *
++ * With no model attached the chip reads as absent: 0xff, nHOST_INT high.
++ *
++ * protocol=spip: the chip runs Silicon Labs' EZSP-SPI protocol instead
++ * (EmberZNet's NCP, or an image that speaks its framing), with
++ * qemu/ui/ezsp_ncp.py behind the port. A transaction is the host's command
++ * and its 0xa7 terminator, then 0xff clocked until the chip has its answer,
++ * then the answer and its terminator. The model does the protocol: it sees
++ * every byte the host clocks into an armed port ('d') and the lines, and
++ * sends the answer of the transaction under way. At nSSEL rising it says
++ * whether the transaction went through whole ('x' 1: armed, and its answer
++ * and terminator clocked out), as the chip checks the bytes it sent:
++ *
++ *   model -> QEMU, in this mode:
++ *     'b' byte   the next byte of the answer
++ *     'e' 0      the answer is complete: nHOST_INT goes low until the host
++ *                clocks its first byte, and the host reads it, then 0xa7
++ *     'i' level  nHOST_INT outside a transaction (0 = low)
++ *     'a' level  the SPI port runs; 'f' 0 the chip rebooted
++ *
++ * A port is armed when nSSEL falls with it running, as the chip's DMA is
++ * set up only while nSSEL is idle: a transaction begun while it sleeps or
++ * boots stays lost, 0xff out and its MOSI dropped, even once it runs. An
++ * answer that comes after nSSEL rose is dropped with its transaction.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "chardev/char-fe.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/misc/em35x_ncp.h"
++#include "hw/ssi/ssi.h"
++#include "qemu/fifo8.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define EM35X_NCP_RING_DEPTH    4096
++#define EM35X_NCP_FRAME_MAX     0xfe    /* stream bytes per SPI frame */
++#define EM35X_NCP_XFER_MAX      0x110   /* a transaction, as the host sizes it */
++#define EM35X_NCP_TERMINATOR    0xa7    /* SPIP: ends a command and an answer */
++
++OBJECT_DECLARE_SIMPLE_TYPE(EM35xNcpState, EM35X_NCP)
++
++struct EM35xNcpState {
++    SSIPeripheral parent_obj;
++
++    CharFrontend chr;
++    qemu_irq nhost_int;
++    Fifo8 ring;                 /* stream bytes for the host */
++    bool nssel, nreset, nwake;
++    bool up;                    /* the SPI port runs ('a') */
++    bool first;                 /* no transaction since the boot yet */
++    bool sleep_pending;         /* 'z': sleep once the ring is out */
++    bool asleep;
++    bool waking;                /* woken by nWAKE: nHOST_INT low till it rises */
++    bool lost;                  /* this transaction woke the chip */
++
++    /* The transaction in progress. */
++    uint8_t miso[EM35X_NCP_XFER_MAX];
++    int miso_len;               /* 0xff, H, L, and L stream bytes */
++    int reply_len;              /* L */
++    uint8_t mosi[EM35X_NCP_XFER_MAX];
++    int clocked;
++
++    uint8_t msg[2];             /* a message from the model, in progress */
++    int msg_len;
++
++    /* protocol=spip */
++    char *protocol;
++    bool spip;
++    bool armed;                 /* the port ran when nSSEL fell */
++    bool int_low;               /* the model's nHOST_INT between them */
++    uint8_t answer[EM35X_NCP_XFER_MAX];
++    int answer_len;
++    bool answered;              /* the answer is complete ('e') */
++    int answer_out;             /* its bytes clocked, the terminator last */
++};
++
++static void em35x_send(EM35xNcpState *s, char kind, uint8_t val)
++{
++    uint8_t msg[2] = { kind, val };
++
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_chr_fe_write_all(&s->chr, msg, sizeof(msg));
++    }
++}
++
++static void em35x_update_int(EM35xNcpState *s)
++{
++    bool low;
++
++    if (s->spip) {
++        low = s->nssel ? s->int_low : s->answered && s->answer_out == 0;
++        qemu_set_irq(s->nhost_int, !low);
++        return;
++    }
++    low = s->waking ||
++               (s->up && !s->asleep && !fifo8_is_empty(&s->ring) &&
++                s->nssel && s->nwake);
++
++    qemu_set_irq(s->nhost_int, !low);
++}
++
++static void em35x_sleep_if_done(EM35xNcpState *s)
++{
++    if (s->sleep_pending && fifo8_is_empty(&s->ring) && s->nssel) {
++        s->sleep_pending = false;
++        s->asleep = true;
++    }
++}
++
++static void spip_reset_answer(EM35xNcpState *s)
++{
++    s->answer_len = s->answer_out = 0;
++    s->answered = false;
++}
++
++/* nSSEL fell: lay out what the chip clocks back. */
++static void em35x_select(EM35xNcpState *s)
++{
++    if (s->spip) {
++        spip_reset_answer(s);
++        s->armed = s->up;
++        return;
++    }
++    s->clocked = 0;
++    s->miso_len = 0;
++    s->reply_len = 0;
++    if (s->asleep) {
++        s->asleep = false;
++        s->lost = true;
++    }
++    if (!s->up || s->lost) {
++        return;
++    }
++    /* Peek: only what gets clocked out leaves the ring. */
++    s->reply_len = fifo8_peek_buf(&s->ring, s->miso + 3,
++                                  MIN(fifo8_num_used(&s->ring),
++                                      EM35X_NCP_FRAME_MAX));
++    s->miso[0] = 0xff;
++    s->miso[1] = 0x31 | (s->first ? 0x08 : 0);
++    s->miso[2] = s->reply_len;
++    s->miso_len = 3 + s->reply_len;
++}
++
++/* nSSEL rose: retire what went out, take in what came. */
++static void em35x_deselect(EM35xNcpState *s)
++{
++    int i, len;
++
++    if (s->spip) {
++        /* Whether the answer went out whole: the chip reports it if not. */
++        em35x_send(s, 'x', s->armed && s->answered &&
++                           s->answer_out > s->answer_len);
++        spip_reset_answer(s);
++        s->armed = false;
++        return;
++    }
++    if (s->lost) {
++        s->lost = false;
++        return;
++    }
++    if (!s->up) {
++        return;
++    }
++    /* A reboot ('f') may have emptied the ring meanwhile. */
++    if (s->clocked > 3) {
++        fifo8_drop(&s->ring, MIN(MIN(s->reply_len, s->clocked - 3),
++                                 fifo8_num_used(&s->ring)));
++    }
++    if (s->clocked >= 2) {
++        s->first = false;
++    }
++    em35x_sleep_if_done(s);
++    i = 0;
++    while (i < 5 && i < s->clocked &&
++           (s->mosi[i] == 0x00 || s->mosi[i] == 0xff)) {
++        i++;
++    }
++    if (i + 2 > s->clocked) {
++        return;
++    }
++    if ((s->mosi[i] & 0xe1) != 0x20 || !(s->mosi[i] & 0x10)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "em35x-ncp: bad frame header 0x%02x\n",
++                      s->mosi[i]);
++        return;
++    }
++    len = MIN(s->mosi[i + 1], s->clocked - (i + 2));
++    for (int j = 0; j < len; j++) {
++        em35x_send(s, 'd', s->mosi[i + 2 + j]);
++    }
++}
++
++static uint32_t em35x_transfer(SSIPeripheral *dev, uint32_t val)
++{
++    EM35xNcpState *s = EM35X_NCP(dev);
++    uint8_t out;
++
++    if (s->spip) {
++        if (s->nssel || !s->armed) {
++            return 0xff;
++        }
++        em35x_send(s, 'd', val);
++        if (!s->answered) {
++            return 0xff;
++        }
++        if (s->answer_out < s->answer_len) {
++            out = s->answer[s->answer_out++];
++        } else if (s->answer_out == s->answer_len) {
++            out = EM35X_NCP_TERMINATOR;
++            s->answer_out++;
++        } else {
++            out = 0xff;
++        }
++        em35x_update_int(s);
++        return out;
++    }
++    /* The bus is shared by chip selects this device doesn't see. */
++    if (s->nssel || !s->up || s->lost) {
++        return 0xff;
++    }
++    out = s->clocked < s->miso_len ? s->miso[s->clocked] : 0xff;
++    if (s->clocked < EM35X_NCP_XFER_MAX) {
++        s->mosi[s->clocked++] = val;
++    }
++    return out;
++}
++
++static void em35x_line(void *opaque, char kind, bool *line, int level)
++{
++    EM35xNcpState *s = opaque;
++
++    if (*line != !!level) {
++        *line = !!level;
++        em35x_send(s, kind, *line);
++    }
++}
++
++static void em35x_nssel(void *opaque, int n, int level)
++{
++    EM35xNcpState *s = opaque;
++    bool was = s->nssel;
++
++    em35x_line(s, 's', &s->nssel, level);
++    if (was && !s->nssel) {
++        em35x_select(s);
++    } else if (!was && s->nssel) {
++        em35x_deselect(s);
++    }
++    em35x_update_int(s);
++}
++
++static void em35x_nreset(void *opaque, int n, int level)
++{
++    EM35xNcpState *s = opaque;
++
++    em35x_line(s, 'r', &s->nreset, level);
++}
++
++static void em35x_nwake(void *opaque, int n, int level)
++{
++    EM35xNcpState *s = opaque;
++
++    em35x_line(s, 'w', &s->nwake, level);
++    if (!s->nwake && s->asleep) {
++        s->asleep = false;
++        s->waking = true;
++    } else if (s->nwake) {
++        s->waking = false;
++    }
++    em35x_update_int(s);
++}
++
++/* A message from an EZSP-SPI model. */
++static void spip_message(EM35xNcpState *s, uint8_t kind, uint8_t val)
++{
++    switch (kind) {
++    case 'b':
++        /* Only for the transaction under way, and only once. */
++        if (!s->nssel && s->armed && !s->answered &&
++            s->answer_len < EM35X_NCP_XFER_MAX - 1) {
++            s->answer[s->answer_len++] = val;
++        }
++        break;
++    case 'e':
++        if (!s->nssel && s->armed && s->answer_len > 0) {
++            s->answered = true;
++        }
++        break;
++    case 'i':
++        s->int_low = val == 0;
++        break;
++    case 'a':
++        s->up = val != 0;
++        break;
++    case 'f':
++        spip_reset_answer(s);
++        s->armed = false;
++        s->int_low = false;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "em35x-ncp: bad spip message 0x%02x\n",
++                      kind);
++    }
++    em35x_update_int(s);
++}
++
++static void em35x_message(EM35xNcpState *s, uint8_t kind, uint8_t val)
++{
++    if (s->spip) {
++        spip_message(s, kind, val);
++        return;
++    }
++    switch (kind) {
++    case 'd':
++        if (!fifo8_is_full(&s->ring)) {
++            fifo8_push(&s->ring, val);
++        }
++        break;
++    case 'a':
++        s->up = val != 0;
++        break;
++    case 'f':
++        fifo8_reset(&s->ring);
++        s->first = true;
++        s->sleep_pending = s->asleep = s->waking = false;
++        break;
++    case 'z':
++        s->sleep_pending = true;
++        em35x_sleep_if_done(s);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "em35x-ncp: bad message 0x%02x\n",
++                      kind);
++    }
++    em35x_update_int(s);
++}
++
++static int em35x_chr_can_read(void *opaque)
++{
++    return 256;
++}
++
++static void em35x_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    EM35xNcpState *s = opaque;
++
++    for (int i = 0; i < size; i++) {
++        s->msg[s->msg_len++] = buf[i];
++        if (s->msg_len == sizeof(s->msg)) {
++            s->msg_len = 0;
++            em35x_message(s, s->msg[0], s->msg[1]);
++        }
++    }
++}
++
++static void em35x_chr_event(void *opaque, QEMUChrEvent event)
++{
++    EM35xNcpState *s = opaque;
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        /* A new model: tell it where the lines stand. */
++        s->msg_len = 0;
++        em35x_send(s, 's', s->nssel);
++        em35x_send(s, 'r', s->nreset);
++        em35x_send(s, 'w', s->nwake);
++        break;
++    case CHR_EVENT_CLOSED:
++        /* The chip is gone with it. */
++        fifo8_reset(&s->ring);
++        spip_reset_answer(s);
++        s->armed = s->int_low = false;
++        s->up = false;
++        s->sleep_pending = s->asleep = s->waking = false;
++        em35x_update_int(s);
++        break;
++    default:
++        break;
++    }
++}
++
++static void em35x_realize(SSIPeripheral *dev, Error **errp)
++{
++    EM35xNcpState *s = EM35X_NCP(dev);
++
++    if (!s->protocol || !strcmp(s->protocol, "connectip")) {
++        s->spip = false;
++    } else if (!strcmp(s->protocol, "spip")) {
++        s->spip = true;
++    } else {
++        error_setg(errp, "em35x-ncp: protocol is connectip or spip, not %s",
++                   s->protocol);
++        return;
++    }
++    fifo8_create(&s->ring, EM35X_NCP_RING_DEPTH);
++    qdev_init_gpio_in_named(DEVICE(dev), em35x_nssel, EM35X_NCP_NSSEL, 1);
++    qdev_init_gpio_in_named(DEVICE(dev), em35x_nreset, EM35X_NCP_NRESET, 1);
++    qdev_init_gpio_in_named(DEVICE(dev), em35x_nwake, EM35X_NCP_NWAKE, 1);
++    qdev_init_gpio_out_named(DEVICE(dev), &s->nhost_int, EM35X_NCP_NHOST_INT,
++                             1);
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_chr_fe_set_handlers(&s->chr, em35x_chr_can_read, em35x_chr_read,
++                                 em35x_chr_event, NULL, s, NULL, true);
++    }
++}
++
++static void em35x_reset(DeviceState *dev)
++{
++    EM35xNcpState *s = EM35X_NCP(dev);
++
++    /*
++     * The SoC's reset is not the chip's: the model's state (up, the ring)
++     * stands until it says otherwise or nRESET reboots it.
++     */
++    s->nssel = s->nreset = s->nwake = true;
++    s->waking = s->lost = false;
++    s->clocked = s->miso_len = s->reply_len = 0;
++    spip_reset_answer(s);
++    s->armed = false;
++    em35x_update_int(s);
++}
++
++static const Property em35x_properties[] = {
++    DEFINE_PROP_CHR("chardev", EM35xNcpState, chr),
++    DEFINE_PROP_STRING("protocol", EM35xNcpState, protocol),
++};
++
++static void em35x_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(oc);
++
++    k->realize = em35x_realize;
++    k->transfer_raw = em35x_transfer;
++    device_class_set_legacy_reset(dc, em35x_reset);
++    device_class_set_props(dc, em35x_properties);
++    dc->desc = "Silicon Labs EM35x NCP (SPI port; application via chardev)";
++}
++
++static const TypeInfo em35x_info = {
++    .name = TYPE_EM35X_NCP,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(EM35xNcpState),
++    .class_init = em35x_class_init,
++};
++
++static void em35x_register_types(void)
++{
++    type_register_static(&em35x_info);
++}
++
++type_init(em35x_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 22e09f6..5bd9086 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -170,3 +170,4 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(when: 'CONFIG_EM35X_NCP', if_true: files('em35x_ncp.c'))
+diff --git a/include/hw/misc/em35x_ncp.h b/include/hw/misc/em35x_ncp.h
+new file mode 100644
+index 0000000..755e7f4
+--- /dev/null
++++ b/include/hw/misc/em35x_ncp.h
+@@ -0,0 +1,18 @@
++/*
++ * Silicon Labs EM35x network co-processor, as a chardev (SPI and its lines).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_EM35X_NCP_H
++#define HW_MISC_EM35X_NCP_H
++
++#define TYPE_EM35X_NCP "em35x-ncp"
++
++/* Named GPIO inputs (driven by the host SoC) and output (to it). */
++#define EM35X_NCP_NSSEL     "nssel"
++#define EM35X_NCP_NRESET    "nreset"
++#define EM35X_NCP_NWAKE     "nwake"
++#define EM35X_NCP_NHOST_INT "nhost-int"
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

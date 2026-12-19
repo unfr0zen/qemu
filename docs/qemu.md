@@ -395,7 +395,7 @@ unit's own network is the open access point `QEMU`, channel 6, BSSID
 `02:43:34:10:00:01`. `run.sh` puts QEMU's user-mode network behind it
 (`-nic user,model=bcm43341,restrict=on`), so the unit is 10.0.2.15 with a
 default route through 10.0.2.2 (set by the pre-boot, below), and nothing
-past that. `restrict=on` is enforced by QEMU's front end (patch 0152), not
+past that. `restrict=on` is enforced by QEMU's front end (`patches/common/0002`), not
 libslirp: the unit still answers on host forwards, UDP included (Matter on
 5540), and reaches its guest forwards and slirp's DHCP and DNS. `--cloud`
 lifts `restrict=on`. Online, the unit signs in to Nest's service as the
@@ -618,34 +618,30 @@ resolve; anything the model does not cover is reported once with `-d unimp`.
 ## Hardware model
 
 The machine is a patch series on QEMU v11.0.0 (`98b060d`) in
-`patches/`, applied to the `qemu-src/` clone by `setup.sh`.
+`patches/`, applied to the `qemu-src/` clone by `setup.sh`: `common/`
+holds the models more than one board uses, `diamond3/` the rest.
 
-| Patches | Model |
+| Patch | Model |
 | --- | --- |
-| 0001–0005 | i.MX6SX SoC container (Cortex-A9, GIC, the 6SX memory map from `fdt@3`) and the `diamond3` machine |
-| 0006, 0014 | GPMI NAND controller with APBH DMA and BCH |
-| 0007 | Boot ROM stub: loads U-Boot from NAND, resets the CPU on watchdog reboot |
-| 0008, 0009, 0155, 0157, 0158 | SDMA (channel 0 context loads, BD transfers on peripheral DMA requests, UART receive bursts; the 6SX wires none) and an MMDC stub |
-| 0156 | i.MX UART: UCR2.SRST resets what the RM lists and keeps the control registers |
-| 0159 | i.MX GPIO: PSR reads back the level an output drives |
-| 0160 | LCDIF: VSYNC_EDGE latches a vertical front porch after CUR_FRAME_DONE, so a pan followed by a VSYNC wait costs one frame |
-| 0010 | PFUZE200 PMIC on i2c4 |
-| 0011, 0016, 0018, 0019 | vf610 ADCs: the magwheel's two Hall channels (`wheel-position`, `-global imx6.adc.wheel-degrees=N`), the battery divider |
-| 0012, 0013, 0017 | LCDIF scanout with its interrupts, and the SoC wiring of the above |
-| 0015 | `flintstone.board`: the button, and the firmware-driven lines, over a chardev |
-| 0020–0022 | SDIO card (CMD5/52/53, card interrupt, power line); the i.MX uSDHC keeps its interrupt enables through a reset-all, as the vendor kernel's `esdhc_hw_reset()` assumes |
-| 0023, 0024 | BCM43341 WiFi chip, and its wiring: GPIO1_IO04 power, GPIO5_IO15 interrupt |
-| 0025 | The i.MX I2C controller completes a NAKed byte with its interrupt (no timeout per transfer to an absent device) |
-| 0026 | LM3695 backlight driver on i2c2 0x63, a register file for the vendor `lm3695_bl` driver |
-| 0027 | Vivante GC400T GPU3D: front end, MMU, resolve engine, fast clear and a software 3D pipeline for the stock galcore stack |
-| 0030, 0031 | Boot ROM stub: loads the image fw1's IVT describes (a system update's U-Boot is larger), and applies its DCD |
-| 0032 | `em35x-ncp`: the EM357 radio's SPI slave (ECSPI3) and its nRESET, nWAKE, nHOST_INT lines, on a chardev |
-| 0033 | `em35x-ncp`: the chip's SPI port (reply framing, nHOST_INT, deep sleep); the chardev carries the byte stream |
-| 0034 | BCM43341: the channel answers brcmfmac needs (chanspec, chanspecs by bandwidth, bw_cap, rxchain, country) |
-| 0035 | Vivante rasteriser: a pixel on an edge two triangles share is drawn exactly once (no dotted seams) |
-| 0036 | i.MX PWM1-4 (the registers `pwm-imx` programs), PWM1's frequency and the piezo enable (GPIO1_IO05) reported on `flintstone.board` |
-| 0110 | i.MX GPT: the counter runs on the virtual clock, so the guest's clock keeps real time while a device model holds the vCPU thread (the GPU's software draws); before, it lost that time and ran at about two thirds under UI load |
-| 0189 | `em35x-ncp`: `protocol=spip`, Silicon Labs' EZSP-SPI framing on the same port, its answers and nHOST_INT from the model (`ui/ezsp_ncp.py`) |
+| diamond3/0005 | i.MX6SX SoC container (Cortex-A9, GIC, the 6SX memory map from `fdt@3`) and its wiring of the models below |
+| diamond3/0006 | The `diamond3` machine. Boot ROM stub: loads the image fw1's IVT describes (a system update's U-Boot is larger), applies its DCD, resets the CPU on watchdog reboot. BCM43341 wiring: GPIO1_IO04 power, GPIO5_IO15 interrupt |
+| common/0011 | GPMI NAND controller with APBH DMA and BCH |
+| common/0012, common/0013 | SDMA (channel 0 context loads, BD transfers on peripheral DMA requests, UART receive bursts; the 6SX wires none) and an MMDC stub |
+| common/0005 | i.MX UART: UCR2.SRST resets what the RM lists and keeps the control registers |
+| common/0006 | i.MX GPIO: PSR reads back the level an output drives |
+| common/0016 | LCDIF scanout with its interrupts; VSYNC_EDGE latches a vertical front porch after CUR_FRAME_DONE, so a pan followed by a VSYNC wait costs one frame |
+| diamond3/0001 | PFUZE200 PMIC on i2c4 |
+| common/0015 | vf610 ADCs: the magwheel's two Hall channels (`wheel-position`, `-global imx6.adc.wheel-degrees=N`), the battery divider |
+| common/0021 | `flintstone.board`: the button, and the firmware-driven lines, over a chardev |
+| common/0004 | SDIO card (CMD5/52/53, card interrupt, power line); the i.MX uSDHC keeps its interrupt enables through a reset-all, as the vendor kernel's `esdhc_hw_reset()` assumes |
+| common/0019 | BCM43341 WiFi chip, with the channel answers brcmfmac needs (chanspec, chanspecs by bandwidth, bw_cap, rxchain, country) |
+| common/0007 | The i.MX I2C controller completes a NAKed byte with its interrupt (no timeout per transfer to an absent device) |
+| common/0017 | LM3695 backlight driver on i2c2 0x63, a register file for the vendor `lm3695_bl` driver |
+| diamond3/0003 | Vivante GC400T GPU3D: front end, MMU, resolve engine, fast clear and a software 3D pipeline for the stock galcore stack; a pixel on an edge two triangles share is drawn exactly once |
+| common/0020 | `em35x-ncp`: the EM357 radio's SPI slave (ECSPI3) and its nRESET, nWAKE, nHOST_INT lines; the chip's SPI port (reply framing, nHOST_INT, deep sleep), the chardev carrying the byte stream; `protocol=spip`, Silicon Labs' EZSP-SPI framing on the same port, its answers and nHOST_INT from the model (`ui/ezsp_ncp.py`) |
+| common/0014 | i.MX PWM1-4 (the registers `pwm-imx` programs), PWM1's frequency and the piezo enable (GPIO1_IO05) reported on `flintstone.board` |
+| common/0009 | i.MX GPT: the counter runs on the virtual clock, so the guest's clock keeps real time while a device model holds the vCPU thread (the GPU's software draws) |
+| diamond3/0004 | `chardev-da14580`: the DA14580 BLE radio's UART transports and paired temperature sensors |
 
 ## Debugging
 
@@ -665,12 +661,39 @@ The machine is a patch series on QEMU v11.0.0 (`98b060d`) in
 
 ## Developing the machine
 
-Work in `qemu-src/`, commit, and regenerate the
-series; the patches are the source of truth:
+The patches are the source of truth: `patches/common/` for models more
+than one board uses, then one directory per board (`diamond3`, `j49`,
+`mimxrt1061`, `onyx`), one patch per device model, applied in name
+order. A change to a model revises the patch that introduced it; it is
+never a new patch on top. Only a new device model gets a new patch.
+
+Turn the series into commits, with a branch marking the end of each
+directory:
 
 ```sh
 cd qemu-src
-git format-patch 98b060d..HEAD -o ../patches/
+git checkout -qf 98b060d && git clean -fdq -e /build-docker/
+for d in ../patches/*/; do
+  git am -q "$d"*.patch && git branch -f "stack/$(basename "$d")"
+done
+```
+
+Commit the change as a fixup of the patch's commit and fold it in; the
+`stack/*` branches follow:
+
+```sh
+git commit -a --fixup=<commit>
+git rebase -i --autosquash --update-refs 98b060d
+```
+
+Regenerate the directories and rebuild:
+
+```sh
+prev=98b060d
+for d in common diamond3 j49 mimxrt1061 onyx; do
+  rm ../patches/$d/*.patch
+  git format-patch -q $prev..stack/$d -o ../patches/$d; prev=stack/$d
+done
 cd .. && ./setup.sh docker    # incremental rebuild, about a minute
 ```
 

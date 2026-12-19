@@ -1,0 +1,401 @@
+From a0b420f4d80faf2c803de36df9fc6ff555a41312 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 -0500
+Subject: [PATCH 21/21] hw/arm: Nest board companion
+
+The Nest boards' button, board lines, backplate-detect and piezo output
+carried over a chardev, shared by the i.MX-based machines.
+---
+ hw/arm/Kconfig                    |   3 +
+ hw/arm/flintstone_board.c         | 310 ++++++++++++++++++++++++++++++
+ hw/arm/meson.build                |   1 +
+ include/hw/arm/flintstone_board.h |  34 ++++
+ 4 files changed, 348 insertions(+)
+ create mode 100644 hw/arm/flintstone_board.c
+ create mode 100644 include/hw/arm/flintstone_board.h
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 4e50fb1..b4ae50c 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -198,6 +198,9 @@ config SABRELITE
+     select FSL_IMX6
+     select SSI_M25P80
+ 
++config NEST_BOARD
++    bool
++
+ config STELLARIS
+     bool
+     default y
+diff --git a/hw/arm/flintstone_board.c b/hw/arm/flintstone_board.c
+new file mode 100644
+index 0000000..a8f62da
+--- /dev/null
++++ b/hw/arm/flintstone_board.c
+@@ -0,0 +1,310 @@
++/*
++ * The board around the i.MX6SX, as a chardev — Nest Display-3.4.
++ *
++ * Every physical control on this product is wired to a GPIO bank, and the
++ * stock firmware knows them only through those banks (gpio-keys, device
++ * tree exporters, gpio-poweroff). This device is the other end of those
++ * wires — a chardev so something outside QEMU can press the button and
++ * watch what the firmware drives, with nothing in the guest knowing it is
++ * being watched:
++ *
++ *   HU-BUTTON   (out of this device, into GPIO2_IO18) the front button,
++ *               gpio-keys "HU Button", active high, KEY_ENTER.
++ *   BP-DETACHED (out of this device, into GPIO5_IO13) the backplate detect
++ *               line, the DT's sensor-mcu-gpios "detect#": low while the
++ *               display sits on its base, as it does from reset.
++ *   POWEROFF    (GPIO1_IO11) gpio-poweroff: the firmware raises it to cut
++ *               the board's power.
++ *   WIFI-RESET  (GPIO1_IO04) the Broadcom wifi module's reset line.
++ *   HALL-ENABLE (GPIO7_IO02) the wheel's Hall sensor power (active low).
++ *   VBATT-EN    (GPIO6_IO16) the battery divider's ADC input enable.
++ *   BEEPER-EN   (GPIO1_IO05) the piezo's enable (pwm-beeper, active low).
++ *   BEEPER      (PWM1) the piezo's drive, as the frequency PWM1 runs at:
++ *               pwm-beeper plays a click as 2 kHz for 3 ms.
++ *
++ * Lines out, one per change, stamped with guest time in microseconds
++ * (level in permille, 0 and 1000 — the lines are plain GPIO):
++ *
++ *   POWEROFF out 1000 1234567   firmware is powering the board off
++ *   HU-BUTTON in 1000 1234567   the button level the SoC sees
++ *   BEEPER out 2000 1234567     the piezo is driven at 2000 Hz (0: still;
++ *                               the level is in Hz for this one)
++ *
++ * Lines in:
++ *
++ *   set HU-BUTTON 1             press the button (0 = release)
++ *   hold HU-BUTTON 1 3000       press it for exactly 3000 ms of guest
++ *                               time, then release
++ *   set BP-DETACHED 1           lift the display off its base (0 = put
++ *                               it back)
++ *   dump                        report every line again
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "chardev/char-fe.h"
++#include "hw/arm/flintstone_board.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/core/sysbus.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "system/runstate.h"
++
++static const char *const flintstone_board_in_names[FLINTSTONE_BOARD_IN] = {
++    "POWEROFF",
++    "WIFI-RESET",
++    "HALL-ENABLE",
++    "VBATT-EN",
++    "BEEPER-EN",
++};
++
++struct FlintstoneBoardState {
++    DeviceState parent_obj;
++
++    CharFrontend chr;
++    QEMUTimer *hold;            /* ends the pending "hold" */
++    int hold_level;
++    GString *cmd;
++
++    bool poweroff_exit;
++
++    qemu_irq button;            /* into GPIO2_IO18 */
++    bool button_level;
++    qemu_irq detect;            /* into GPIO5_IO13, low while attached */
++    bool detached;
++
++    bool lines[FLINTSTONE_BOARD_IN];
++    int beeper_hz;
++};
++
++static void board_send_line(FlintstoneBoardState *s, const char *line)
++{
++    qemu_chr_fe_write_all(&s->chr, (const uint8_t *)line, strlen(line));
++}
++
++static void board_emit(FlintstoneBoardState *s, const char *name,
++                       char dir, int level)
++{
++    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    g_autofree char *line = g_strdup_printf("%s %c %d %" PRId64 "\n",
++                                            name, dir, level, t / SCALE_US);
++    board_send_line(s, line);
++}
++
++static void board_set_button(FlintstoneBoardState *s, bool level)
++{
++    if (level == s->button_level) {
++        return;
++    }
++    s->button_level = level;
++    qemu_set_irq(s->button, level);
++    board_emit(s, "HU-BUTTON", 'i', level ? 1000 : 0);
++}
++
++static void board_set_detached(FlintstoneBoardState *s, bool detached)
++{
++    if (detached == s->detached) {
++        return;
++    }
++    s->detached = detached;
++    qemu_set_irq(s->detect, detached);
++    board_emit(s, "BP-DETACHED", 'i', detached ? 1000 : 0);
++}
++
++static void board_set_line(FlintstoneBoardState *s, int line, bool level)
++{
++    assert(line >= 0 && line < FLINTSTONE_BOARD_IN);
++
++    if (level == s->lines[line]) {
++        return;
++    }
++    s->lines[line] = level;
++    board_emit(s, flintstone_board_in_names[line], 'o', level ? 1000 : 0);
++
++    if (line == FLINTSTONE_BOARD_IN_POWEROFF && level && s->poweroff_exit) {
++        /* The firmware believes it just cut the board's power. */
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++    }
++}
++
++static void flintstone_board_hold_end(void *opaque)
++{
++    FlintstoneBoardState *s = opaque;
++
++    board_set_button(s, !s->hold_level);
++}
++
++static void board_command(FlintstoneBoardState *s, const char *line)
++{
++    g_auto(GStrv) argv = g_strsplit(line, " ", 0);
++    char *end;
++    int64_t ms;
++    int level;
++
++    if (!argv[0] || !*argv[0]) {
++        return;
++    }
++    if (!strcmp(argv[0], "dump")) {
++        /* A new listener starts from the whole picture. */
++        board_emit(s, "HU-BUTTON", 'i', s->button_level ? 1000 : 0);
++        for (int i = 0; i < FLINTSTONE_BOARD_IN; i++) {
++            board_emit(s, flintstone_board_in_names[i], 'o',
++                       s->lines[i] ? 1000 : 0);
++        }
++        board_emit(s, "BEEPER", 'o', s->beeper_hz);
++        board_emit(s, "BP-DETACHED", 'i', s->detached ? 1000 : 0);
++        return;
++    }
++    if (!strcmp(argv[0], "set") && argv[1] && argv[2] && !argv[3] &&
++        !strcmp(argv[1], "BP-DETACHED") &&
++        (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
++        board_set_detached(s, argv[2][0] == '1');
++        return;
++    }
++    if ((!strcmp(argv[0], "set") || !strcmp(argv[0], "hold")) &&
++        argv[1] && argv[2] && !strcmp(argv[1], "HU-BUTTON") &&
++        (!strcmp(argv[2], "0") || !strcmp(argv[2], "1"))) {
++        level = argv[2][0] == '1';
++        if (!strcmp(argv[0], "set") && !argv[3]) {
++            board_set_button(s, level);
++            return;
++        }
++        if (!strcmp(argv[0], "hold") && argv[3] && !argv[4]) {
++            ms = g_ascii_strtoll(argv[3], &end, 10);
++            if (ms > 0 && !*end) {
++                /* One hold at a time: a new one first lets the last go. */
++                if (timer_pending(s->hold)) {
++                    timer_del(s->hold);
++                    flintstone_board_hold_end(s);
++                }
++                s->hold_level = level;
++                board_set_button(s, level);
++                timer_mod(s->hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                   ms * SCALE_MS);
++                return;
++            }
++        }
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "flintstone.board: bad command '%s'\n",
++                  line);
++}
++
++static int board_chr_can_read(void *opaque)
++{
++    return 256;
++}
++
++static void board_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    FlintstoneBoardState *s = opaque;
++
++    for (int i = 0; i < size; i++) {
++        if (buf[i] == '\n') {
++            board_command(s, s->cmd->str);
++            g_string_truncate(s->cmd, 0);
++        } else if (buf[i] != '\r') {
++            g_string_append_c(s->cmd, buf[i]);
++        }
++    }
++}
++
++static void board_chr_event(void *opaque, QEMUChrEvent event)
++{
++    FlintstoneBoardState *s = opaque;
++
++    if (event == CHR_EVENT_OPENED) {
++        g_string_truncate(s->cmd, 0);
++        board_command(s, "dump");
++    }
++}
++
++static void flintstone_board_gpio_in(void *opaque, int line, int level)
++{
++    FlintstoneBoardState *s = opaque;
++
++    board_set_line(s, line, level != 0);
++}
++
++static void flintstone_board_beeper(void *opaque, int n, int hz)
++{
++    FlintstoneBoardState *s = opaque;
++
++    if (hz != s->beeper_hz) {
++        s->beeper_hz = hz;
++        board_emit(s, "BEEPER", 'o', hz);
++    }
++}
++
++static void flintstone_board_reset(DeviceState *dev)
++{
++    FlintstoneBoardState *s = FLINTSTONE_BOARD(dev);
++
++    if (s->hold) {
++        timer_del(s->hold);
++    }
++    memset(s->lines, 0, sizeof(s->lines));
++    /* The button rests unpressed: active high, idle low. */
++    s->button_level = false;
++    qemu_set_irq(s->button, 0);
++    /* The display sits on its base. */
++    s->detached = false;
++    qemu_set_irq(s->detect, 0);
++}
++
++static void flintstone_board_realize(DeviceState *dev, Error **errp)
++{
++    FlintstoneBoardState *s = FLINTSTONE_BOARD(dev);
++
++    qdev_init_gpio_out(dev, &s->button, 1);
++    qdev_init_gpio_out_named(dev, &s->detect, FLINTSTONE_BOARD_DETECT, 1);
++    qdev_init_gpio_in(dev, flintstone_board_gpio_in, FLINTSTONE_BOARD_IN);
++    qdev_init_gpio_in_named(dev, flintstone_board_beeper,
++                            FLINTSTONE_BOARD_BEEPER, 1);
++
++    s->cmd = g_string_new(NULL);
++    s->hold = timer_new_ns(QEMU_CLOCK_VIRTUAL, flintstone_board_hold_end, s);
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        qemu_chr_fe_set_handlers(&s->chr, board_chr_can_read, board_chr_read,
++                                 board_chr_event, NULL, s, NULL, true);
++    }
++}
++
++static const Property flintstone_board_properties[] = {
++    DEFINE_PROP_CHR("chardev", FlintstoneBoardState, chr),
++    /*
++     * The firmware raises POWEROFF to cut the board's power; when the UI
++     * is watching, QEMU follows it and exits.
++     */
++    DEFINE_PROP_BOOL("poweroff-exit", FlintstoneBoardState, poweroff_exit,
++                     false),
++};
++
++static void flintstone_board_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = flintstone_board_realize;
++    device_class_set_legacy_reset(dc, flintstone_board_reset);
++    device_class_set_props(dc, flintstone_board_properties);
++    dc->desc = "Nest Display-3.4 board (button and power lines via chardev)";
++}
++
++static const TypeInfo flintstone_board_info = {
++    .name = TYPE_FLINTSTONE_BOARD,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(FlintstoneBoardState),
++    .class_init = flintstone_board_class_init,
++};
++
++static void flintstone_board_register_types(void)
++{
++    type_register_static(&flintstone_board_info);
++}
++
++type_init(flintstone_board_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index b187b94..5ab775f 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -39,6 +39,7 @@ arm_common_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'x
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX31', if_true: files('fsl-imx31.c', 'kzm.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX6', if_true: files('fsl-imx6.c'))
++arm_common_ss.add(when: 'CONFIG_NEST_BOARD', if_true: files('flintstone_board.c'))
+ arm_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed.c',
+   'aspeed_soc_common.c',
+diff --git a/include/hw/arm/flintstone_board.h b/include/hw/arm/flintstone_board.h
+new file mode 100644
+index 0000000..46a285e
+--- /dev/null
++++ b/include/hw/arm/flintstone_board.h
+@@ -0,0 +1,34 @@
++/*
++ * Nest Display-3.4 board companion — the button, the power lines and the
++ * module enables as a chardev, see flintstone_board.c.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_FLINTSTONE_BOARD_H
++#define HW_ARM_FLINTSTONE_BOARD_H
++
++#include "qom/object.h"
++
++#define TYPE_FLINTSTONE_BOARD "flintstone.board"
++
++typedef struct FlintstoneBoardState FlintstoneBoardState;
++DECLARE_INSTANCE_CHECKER(FlintstoneBoardState, FLINTSTONE_BOARD,
++                         TYPE_FLINTSTONE_BOARD)
++
++/* Lines the board (not the SoC) drives, reported over the chardev. */
++enum {
++    FLINTSTONE_BOARD_IN_POWEROFF = 0,   /* GPIO1_IO11, gpio-poweroff */
++    FLINTSTONE_BOARD_IN_WIFI_RESET,     /* GPIO1_IO04, brcm wifi reset */
++    FLINTSTONE_BOARD_IN_HALL_ENABLE,    /* GPIO7_IO02, wheel hall power */
++    FLINTSTONE_BOARD_IN_VBATT_ENABLE,   /* GPIO6_IO16, battery divider */
++    FLINTSTONE_BOARD_IN_BEEPER_ENABLE,  /* GPIO1_IO05, piezo enable */
++    FLINTSTONE_BOARD_IN
++};
++
++/* The piezo's drive: PWM1's frequency in Hz (0 = still), a named input. */
++#define FLINTSTONE_BOARD_BEEPER "beeper"
++
++/* The backplate detect line, a named output: high with the base off. */
++#define FLINTSTONE_BOARD_DETECT "detect"
++
++#endif /* HW_ARM_FLINTSTONE_BOARD_H */
+-- 
+2.54.0 (Apple Git-157)
+
