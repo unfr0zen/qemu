@@ -1,0 +1,787 @@
+From c1be4c12fc4e82b8d50644e8762c2c7ca0e19952 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:12:33 -0500
+Subject: [PATCH 6/8] hw/misc: i.MX6UL CAAM for the boot ROM
+
+Job ring 0, SHA-1 and SHA-256 descriptors, the RNG with its deterministic
+test mode and secure memory allocation: what HABv4 in the boot ROM needs
+to pass its self tests and authenticate a signed image.
+---
+ hw/misc/imx6_caam.c         | 701 ++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build         |   1 +
+ include/hw/misc/imx6_caam.h |  43 +++
+ 3 files changed, 745 insertions(+)
+ create mode 100644 hw/misc/imx6_caam.c
+ create mode 100644 include/hw/misc/imx6_caam.h
+
+diff --git a/hw/misc/imx6_caam.c b/hw/misc/imx6_caam.c
+new file mode 100644
+index 0000000..46b2571
+--- /dev/null
++++ b/hw/misc/imx6_caam.c
+@@ -0,0 +1,701 @@
++/*
++ * i.MX6UL Cryptographic Acceleration and Assurance Module
++ *
++ * Models what the boot ROM's HABv4 library drives: job ring 0 without
++ * interrupts, SHA-1/SHA-256 message descriptors, the RNG state handle
++ * with its deterministic test mode, and secure memory allocation. Other
++ * descriptors complete with an error status, among them the AES-CCM and
++ * blob ones of HAB's encrypted boot, for which HAB logs two warnings.
++ * Secure memory permissions are stored but not enforced.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/guest-random.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "crypto/hash.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/imx6_caam.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++
++#define CAAM_MCFGR              0x0004
++#define   MCFGR_RESETS          (BIT(31) | BIT(28))
++#define CAAM_RDSTA              0x06c0
++#define   RDSTA_IF0             BIT(0)
++#define   RDSTA_TF0             BIT(8)
++#define   RDSTA_SKVN            BIT(30)
++#define   RDSTA_SKVT            BIT(31)
++#define CAAM_CHANUM_MS          0x0ff0
++#define   CHANUM_ONE_RING       (1u << 28)
++#define   CHANUM_ONE_DECO       (1u << 24)
++
++/* The status block, repeated at the end of every job ring's page. */
++#define STATUS_BASE             0x0f00
++#define   STATUS_SMSTA          0xb4
++#define     SMSTA_NORMAL        2
++#define   STATUS_SMPO           0xbc
++#define   STATUS_CSTA           0xd4
++#define     CSTA_IDLE           BIT(1)
++#define     CSTA_MOO_SHIFT      8
++#define   STATUS_SMVID_MS       0xd8
++#define   STATUS_SMVID_LS       0xdc
++#define     SMVID_PAGE_4K       (2u << 16)
++
++#define JR0_IRBAR               0x1004
++#define JR0_IRSR                0x100c
++#define JR0_IRSAR               0x1014
++#define JR0_IRJAR               0x101c
++#define JR0_ORBAR               0x1024
++#define JR0_ORSR                0x102c
++#define JR0_ORJRR               0x1034
++#define JR0_ORSFR               0x103c
++#define JR0_IRRIR               0x105c
++#define JR0_ORWIR               0x1064
++#define JR0_STATUS_SMPO         (0x1000 + STATUS_BASE + STATUS_SMPO)
++/* one permission register per partition, 16 bytes apart */
++#define JR0_SMAPR_FIRST         0x1a04
++#define JR0_SMAPR_LAST          (JR0_SMAPR_FIRST + \
++                                 (IMX6_CAAM_PARTITIONS - 1) * 0x10)
++#define JR0_SMCR                0x1be4
++#define   SMC_ALLOC_PAGE        1
++#define   SMC_DEALLOC_PAGE      2
++#define   SMC_DEALLOC_PARTITION 3
++#define   SMC_PAGE_INQUIRY      5
++#define JR0_SMCSR               0x1bec
++#define   SMCSR_CERR_INVALID    (3u << 14)
++#define   SMCSR_AERR_UNAVAIL    (2u << 12)
++#define   SMCSR_OWNED           (3u << 6)
++
++/* Descriptor commands, bits 31:27, and the fields the ROM uses. */
++#define CMD_KEY                 0x00
++#define CMD_LOAD                0x02
++#define CMD_FIFO_LOAD           0x04
++#define CMD_STORE               0x0a
++#define CMD_FIFO_STORE          0x0c
++#define CMD_OPERATION           0x10
++#define CMD_JUMP                0x14
++#define CMD_HEADER              0x16
++#define CMD_CLASS(w)            extract32(w, 25, 2)
++#define CMD_SGF                 BIT(24)
++#define CMD_IMM                 BIT(23)
++#define CMD_EXT                 BIT(22)
++#define LDST_DATASZ             0x02
++#define LDST_CLRW               0x08
++#define LDST_CONTEXT            0x20
++#define FIFOLD_MSG_LAST2        0x14
++#define FIFOST_RNG              0x34
++#define OP_CLASS1_ALG           2
++#define OP_CLASS2_ALG           4
++#define OP_ALG_SHA1             0x41
++#define OP_ALG_SHA256           0x43
++#define OP_ALG_RNG              0x50
++#define OP_AS(w)                extract32(w, 2, 2)
++#define OP_AS_INITFINAL         3
++#define OP_RNG_GENERATE         0
++#define OP_RNG_INSTANTIATE      1
++#define OP_RNG_RESEED           2
++#define OP_RNG_UNINSTANTIATE    3
++#define OP_RNG_SECURE_KEYS      BIT(12)
++#define OP_RNG_TEST             BIT(0)
++
++#define DESC_MAX_WORDS          64
++#define SG_LAST                 BIT(30)
++#define SG_LENGTH_MASK          0x3fffffff
++#define JOB_BAD_COMMAND         0x40000004
++
++typedef struct CaamJob {
++    uint32_t desc[DESC_MAX_WORDS];
++    uint32_t class1_op;
++    uint32_t class2_op;
++    uint32_t class1_size;
++    /* class 1 key and context, class 2 key and context */
++    uint8_t key[2][IMX6_CAAM_KEY_SIZE];
++    uint32_t key_len[2];
++    uint8_t ctx[2][IMX6_CAAM_CTX_SIZE];
++    uint32_t ctx_len[2];
++} CaamJob;
++
++static void drbg_hash(const struct iovec *iov, size_t niov, uint8_t *out)
++{
++    size_t len = QCRYPTO_HASH_DIGEST_LEN_SHA256;
++
++    qcrypto_hash_bytesv(QCRYPTO_HASH_ALGO_SHA256, iov, niov, &out, &len,
++                        &error_abort);
++}
++
++/* Hash_df of NIST SP 800-90A 10.3.1, always for one seed length */
++static void drbg_derive(uint8_t *out, struct iovec *input, size_t ninput)
++{
++    uint8_t digest[QCRYPTO_HASH_DIGEST_LEN_SHA256];
++    uint8_t prefix[5] = { 0, 0, 0, IMX6_CAAM_DRBG_SEED * 8 >> 8,
++                          IMX6_CAAM_DRBG_SEED * 8 & 0xff };
++    struct iovec iov[4] = { { prefix, sizeof(prefix) } };
++    size_t done, n;
++
++    assert(ninput < ARRAY_SIZE(iov));
++    memcpy(&iov[1], input, ninput * sizeof(*input));
++    for (done = 0; done < IMX6_CAAM_DRBG_SEED; done += n) {
++        prefix[0]++;
++        drbg_hash(iov, ninput + 1, digest);
++        n = MIN(sizeof(digest), IMX6_CAAM_DRBG_SEED - done);
++        memcpy(out + done, digest, n);
++    }
++}
++
++/* v += add, both big endian, modulo the seed length */
++static void drbg_add(uint8_t *v, const uint8_t *add, size_t len)
++{
++    unsigned carry = 0;
++
++    for (size_t i = 1; i <= IMX6_CAAM_DRBG_SEED; i++) {
++        carry += v[IMX6_CAAM_DRBG_SEED - i] + (i <= len ? add[len - i] : 0);
++        v[IMX6_CAAM_DRBG_SEED - i] = carry;
++        carry >>= 8;
++    }
++}
++
++static void drbg_set_v(Imx6CaamDrbg *d, struct iovec *input, size_t ninput)
++{
++    uint8_t v[IMX6_CAAM_DRBG_SEED];
++    uint8_t zero = 0;
++    struct iovec iov[2] = { { &zero, 1 }, { d->v, sizeof(d->v) } };
++
++    drbg_derive(v, input, ninput);
++    memcpy(d->v, v, sizeof(v));
++    drbg_derive(d->c, iov, ARRAY_SIZE(iov));
++    d->reseed_counter = 1;
++}
++
++static void drbg_instantiate(Imx6CaamDrbg *d, CaamJob *job)
++{
++    struct iovec iov[3] = {
++        { job->key[0], job->key_len[0] },   /* entropy */
++        { job->key[1], job->key_len[1] },   /* nonce */
++        { job->ctx[0], job->ctx_len[0] },   /* personalization */
++    };
++
++    drbg_set_v(d, iov, ARRAY_SIZE(iov));
++}
++
++static void drbg_reseed(Imx6CaamDrbg *d, CaamJob *job)
++{
++    uint8_t one = 1;
++    struct iovec iov[3] = {
++        { &one, 1 }, { d->v, sizeof(d->v) }, { job->key[0], job->key_len[0] },
++    };
++
++    drbg_set_v(d, iov, ARRAY_SIZE(iov));
++}
++
++static void drbg_generate(Imx6CaamDrbg *d, uint8_t *out, size_t len)
++{
++    uint8_t digest[QCRYPTO_HASH_DIGEST_LEN_SHA256];
++    uint8_t data[IMX6_CAAM_DRBG_SEED], one = 1, three = 3;
++    uint32_t counter = cpu_to_be32(d->reseed_counter);
++    struct iovec block = { data, sizeof(data) };
++    struct iovec update[2] = { { &three, 1 }, { d->v, sizeof(d->v) } };
++
++    memcpy(data, d->v, sizeof(data));
++    for (size_t done = 0; done < len; done += sizeof(digest)) {
++        drbg_hash(&block, 1, digest);
++        memcpy(out + done, digest, MIN(sizeof(digest), len - done));
++        drbg_add(data, &one, 1);
++    }
++    drbg_hash(update, ARRAY_SIZE(update), digest);
++    drbg_add(d->v, digest, sizeof(digest));
++    drbg_add(d->v, d->c, sizeof(d->c));
++    drbg_add(d->v, (uint8_t *)&counter, sizeof(counter));
++    d->reseed_counter++;
++}
++
++static void caam_random(Imx6CaamState *s, CaamJob *job, uint8_t *out,
++                        size_t len)
++{
++    if (job->class1_op & OP_RNG_TEST) {
++        drbg_generate(&s->drbg, out, len);
++    } else {
++        qemu_guest_getrandom_nofail(out, len);
++    }
++}
++
++static void caam_rng_operation(Imx6CaamState *s, CaamJob *job)
++{
++    uint32_t op = job->class1_op;
++    uint32_t *rdsta = &s->regs[CAAM_RDSTA / 4];
++    bool test = op & OP_RNG_TEST;
++    uint8_t discard[256];
++
++    if (op & OP_RNG_SECURE_KEYS) {
++        *rdsta |= test ? RDSTA_SKVT : RDSTA_SKVN;
++        return;
++    }
++    switch (OP_AS(op)) {
++    case OP_RNG_INSTANTIATE:
++        *rdsta |= RDSTA_IF0 | (test ? RDSTA_TF0 : 0);
++        if (test) {
++            drbg_instantiate(&s->drbg, job);
++        }
++        break;
++    case OP_RNG_RESEED:
++        if (test) {
++            drbg_reseed(&s->drbg, job);
++        }
++        break;
++    case OP_RNG_UNINSTANTIATE:
++        *rdsta &= ~(RDSTA_IF0 | RDSTA_TF0);
++        break;
++    case OP_RNG_GENERATE:
++        /* a data size set beforehand generates without storing */
++        if (job->class1_size) {
++            caam_random(s, job, discard,
++                        MIN(job->class1_size, sizeof(discard)));
++            job->class1_size = 0;
++        }
++        break;
++    }
++}
++
++static bool caam_hash_update(QCryptoHash *hash, uint32_t addr, uint32_t len)
++{
++    uint8_t buf[4096];
++
++    while (len) {
++        uint32_t n = MIN(len, sizeof(buf));
++
++        if (dma_memory_read(&address_space_memory, addr, buf, n,
++                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK ||
++            qcrypto_hash_update(hash, (char *)buf, n, NULL) < 0) {
++            return false;
++        }
++        addr += n;
++        len -= n;
++    }
++    return true;
++}
++
++/* Hash a whole message into the class 2 context. */
++static bool caam_hash(CaamJob *job, uint32_t addr, uint32_t len, bool sg)
++{
++    g_autoptr(QCryptoHash) hash = NULL;
++    uint8_t *digest = job->ctx[1];
++    size_t digest_len;
++    QCryptoHashAlgo alg;
++
++    switch (extract32(job->class2_op, 16, 8)) {
++    case OP_ALG_SHA1:
++        alg = QCRYPTO_HASH_ALGO_SHA1;
++        break;
++    case OP_ALG_SHA256:
++        alg = QCRYPTO_HASH_ALGO_SHA256;
++        break;
++    default:
++        return false;
++    }
++    if (OP_AS(job->class2_op) != OP_AS_INITFINAL) {
++        return false;
++    }
++    hash = qcrypto_hash_new(alg, NULL);
++    if (!hash) {
++        return false;
++    }
++    if (!sg) {
++        if (!caam_hash_update(hash, addr, len)) {
++            return false;
++        }
++    } else {
++        /* entries: address high, address low, flags and length, offset */
++        uint32_t entry[4];
++
++        do {
++            if (dma_memory_read(&address_space_memory, addr, entry,
++                                sizeof(entry),
++                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return false;
++            }
++            for (int i = 0; i < ARRAY_SIZE(entry); i++) {
++                entry[i] = le32_to_cpu(entry[i]);
++            }
++            if (!caam_hash_update(hash, entry[1] + entry[3],
++                                  MIN(entry[2] & SG_LENGTH_MASK, len))) {
++                return false;
++            }
++            len -= MIN(entry[2] & SG_LENGTH_MASK, len);
++            addr += sizeof(entry);
++        } while (len && !(entry[2] & SG_LAST));
++    }
++    digest_len = qcrypto_hash_digest_len(alg);
++    job->ctx_len[1] = digest_len;
++    return !qcrypto_hash_finalize_bytes(hash, &digest, &digest_len, NULL);
++}
++
++/* Fetch command data that follows immediately or sits behind a pointer. */
++static bool caam_fetch(CaamJob *job, uint32_t *pc, uint32_t cmd, uint8_t *out,
++                       size_t size, uint32_t len)
++{
++    if (len > size) {
++        return false;
++    }
++    if (cmd & CMD_IMM) {
++        uint32_t words = DIV_ROUND_UP(len, 4);
++
++        if (*pc + words > DESC_MAX_WORDS) {
++            return false;
++        }
++        memcpy(out, &job->desc[*pc], len);
++        *pc += words;
++        return true;
++    }
++    if (*pc >= DESC_MAX_WORDS) {
++        return false;
++    }
++    return dma_memory_read(&address_space_memory,
++                           le32_to_cpu(job->desc[(*pc)++]), out, len,
++                           MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
++}
++
++static bool caam_command(Imx6CaamState *s, CaamJob *job, uint32_t *pc)
++{
++    uint32_t cmd = le32_to_cpu(job->desc[(*pc)++]);
++    unsigned class = CMD_CLASS(cmd);
++    unsigned unit = class == 2;
++    uint32_t type = extract32(cmd, 16, 7);
++    uint32_t len = extract32(cmd, 0, 16);
++    uint32_t value, addr;
++    uint8_t random[256];
++
++    switch (extract32(cmd, 27, 5)) {
++    case CMD_KEY:
++        len = extract32(cmd, 0, 10);
++        job->key_len[unit] = len;
++        return class && caam_fetch(job, pc, cmd, job->key[unit],
++                                   sizeof(job->key[unit]), len);
++    case CMD_LOAD:
++        len = extract32(cmd, 0, 8);
++        if (type == LDST_CONTEXT && class) {
++            job->ctx_len[unit] = len;
++            return caam_fetch(job, pc, cmd, job->ctx[unit],
++                              sizeof(job->ctx[unit]), len);
++        }
++        if (len != sizeof(value) ||
++            !caam_fetch(job, pc, cmd, (uint8_t *)&value, sizeof(value), len)) {
++            return false;
++        }
++        if (type == LDST_DATASZ && class == 1) {
++            job->class1_size = le32_to_cpu(value);
++            return true;
++        }
++        /* the units keep no state that clearing would change */
++        return type == LDST_CLRW;
++    case CMD_FIFO_LOAD:
++        if (class != 2 || (cmd & CMD_IMM) ||
++            extract32(cmd, 16, 6) != FIFOLD_MSG_LAST2 ||
++            *pc + 1 >= DESC_MAX_WORDS) {
++            return false;
++        }
++        addr = le32_to_cpu(job->desc[(*pc)++]);
++        if (cmd & CMD_EXT) {
++            len = le32_to_cpu(job->desc[(*pc)++]);
++        }
++        return caam_hash(job, addr, len, cmd & CMD_SGF);
++    case CMD_STORE:
++        len = extract32(cmd, 0, 8);
++        if (type != LDST_CONTEXT || !class || len > sizeof(job->ctx[unit]) ||
++            *pc >= DESC_MAX_WORDS) {
++            return false;
++        }
++        return dma_memory_write(&address_space_memory,
++                                le32_to_cpu(job->desc[(*pc)++]),
++                                job->ctx[unit], len,
++                                MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
++    case CMD_FIFO_STORE:
++        if (extract32(cmd, 16, 6) != FIFOST_RNG || len > sizeof(random) ||
++            *pc >= DESC_MAX_WORDS) {
++            return false;
++        }
++        caam_random(s, job, random, len);
++        return dma_memory_write(&address_space_memory,
++                                le32_to_cpu(job->desc[(*pc)++]), random, len,
++                                MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
++    case CMD_OPERATION:
++        switch (extract32(cmd, 24, 3)) {
++        case OP_CLASS1_ALG:
++            if (extract32(cmd, 16, 8) != OP_ALG_RNG) {
++                return false;
++            }
++            job->class1_op = cmd;
++            caam_rng_operation(s, job);
++            return true;
++        case OP_CLASS2_ALG:
++            job->class2_op = cmd;
++            return true;
++        }
++        return false;
++    case CMD_JUMP:
++        /* a jump to the next command waits for the unit to finish */
++        return extract32(cmd, 0, 25) == 1;
++    }
++    return false;
++}
++
++static uint32_t caam_run_job(Imx6CaamState *s, uint32_t addr)
++{
++    g_autofree CaamJob *job = g_new0(CaamJob, 1);
++    uint32_t header, end, pc = 1;
++
++    if (dma_memory_read(&address_space_memory, addr, &header, sizeof(header),
++                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++        return JOB_BAD_COMMAND;
++    }
++    header = le32_to_cpu(header);
++    end = MIN(extract32(header, 0, 7), DESC_MAX_WORDS);
++    if (extract32(header, 27, 5) != CMD_HEADER ||
++        dma_memory_read(&address_space_memory, addr, job->desc, end * 4,
++                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++        return JOB_BAD_COMMAND;
++    }
++    while (pc < end) {
++        uint32_t at = pc;
++
++        if (!caam_command(s, job, &pc)) {
++            qemu_log_mask(LOG_UNIMP, "%s: descriptor 0x%08x command %u: "
++                          "0x%08x\n", __func__, addr, at,
++                          le32_to_cpu(job->desc[at]));
++            return JOB_BAD_COMMAND | at << 8;
++        }
++    }
++    return 0;
++}
++
++/* The ROM submits one job at a time, so none waits for an output slot. */
++static void caam_run_ring(Imx6CaamState *s, uint32_t jobs)
++{
++    uint32_t in_size = s->regs[JR0_IRSR / 4] * 4;
++    uint32_t out_size = s->regs[JR0_ORSR / 4] * 8;
++    uint32_t *in = &s->regs[JR0_IRRIR / 4];
++    uint32_t *out = &s->regs[JR0_ORWIR / 4];
++
++    if (!in_size || !out_size) {
++        return;
++    }
++    while (jobs-- && s->regs[JR0_ORSFR / 4] < s->regs[JR0_ORSR / 4]) {
++        uint32_t result[2] = { 0, cpu_to_le32(JOB_BAD_COMMAND) };
++
++        if (dma_memory_read(&address_space_memory,
++                            s->regs[JR0_IRBAR / 4] + *in, &result[0], 4,
++                            MEMTXATTRS_UNSPECIFIED) == MEMTX_OK) {
++            result[1] = cpu_to_le32(caam_run_job(s, le32_to_cpu(result[0])));
++        }
++        dma_memory_write(&address_space_memory, s->regs[JR0_ORBAR / 4] + *out,
++                         result, sizeof(result), MEMTXATTRS_UNSPECIFIED);
++        *in = (*in + 4) % in_size;
++        *out = (*out + 8) % out_size;
++        s->regs[JR0_ORSFR / 4]++;
++    }
++}
++
++/* Every allocated partition belongs to job ring 0. */
++static void caam_secure_memory_command(Imx6CaamState *s, uint32_t cmd)
++{
++    uint32_t page = extract32(cmd, 16, 16);
++    uint32_t partition = extract32(cmd, 8, 4);
++    uint32_t *status = &s->regs[JR0_SMCSR / 4];
++    uint32_t *owners = &s->regs[JR0_STATUS_SMPO / 4];
++
++    *status = extract32(page, 0, 12) << 16;
++    if (page >= IMX6_CAAM_PAGES || partition >= IMX6_CAAM_PARTITIONS) {
++        *status |= SMCSR_AERR_UNAVAIL;
++        return;
++    }
++    switch (extract32(cmd, 0, 4)) {
++    case SMC_ALLOC_PAGE:
++        if (s->page_partition[page] != IMX6_CAAM_PAGE_FREE) {
++            *status |= SMCSR_AERR_UNAVAIL;
++        } else {
++            s->page_partition[page] = partition;
++        }
++        break;
++    case SMC_DEALLOC_PAGE:
++        s->page_partition[page] = IMX6_CAAM_PAGE_FREE;
++        break;
++    case SMC_DEALLOC_PARTITION:
++        for (int i = 0; i < IMX6_CAAM_PAGES; i++) {
++            if (s->page_partition[i] == partition) {
++                s->page_partition[i] = IMX6_CAAM_PAGE_FREE;
++            }
++        }
++        *owners = deposit32(*owners, partition * 2, 2, 0);
++        break;
++    case SMC_PAGE_INQUIRY:
++        if (s->page_partition[page] != IMX6_CAAM_PAGE_FREE) {
++            *status |= SMCSR_OWNED | s->page_partition[page];
++        }
++        break;
++    default:
++        *status |= SMCSR_CERR_INVALID;
++        break;
++    }
++}
++
++static uint32_t caam_mode_of_operation(Imx6CaamState *s)
++{
++    switch (s->snvs->ssm_state) {
++    case SNVS_SSM_SECURE:
++        return 1;
++    case SNVS_SSM_TRUSTED:
++        return 2;
++    case SNVS_SSM_SOFT_FAIL:
++        return 3;
++    default:
++        return 0;
++    }
++}
++
++static uint64_t caam_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Imx6CaamState *s = opaque;
++
++    if ((offset & 0xf00) == STATUS_BASE) {
++        switch (offset & 0xff) {
++        case STATUS_SMSTA:
++            return IMX6_CAAM_PAGES << 16 | SMSTA_NORMAL;
++        case STATUS_CSTA:
++            return CSTA_IDLE | caam_mode_of_operation(s) << CSTA_MOO_SHIFT;
++        case STATUS_SMVID_MS:
++            return (IMX6_CAAM_PARTITIONS - 1) << 12 | (IMX6_CAAM_PAGES - 1);
++        case STATUS_SMVID_LS:
++            return SMVID_PAGE_4K;
++        }
++    }
++    switch (offset) {
++    case CAAM_CHANUM_MS:
++        return CHANUM_ONE_RING | CHANUM_ONE_DECO;
++    case JR0_IRSAR:
++        return s->regs[JR0_IRSR / 4];
++    }
++    return s->regs[offset / 4];
++}
++
++static void caam_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned size)
++{
++    Imx6CaamState *s = opaque;
++    uint32_t *owners = &s->regs[JR0_STATUS_SMPO / 4];
++
++    if ((offset & 0xf00) == STATUS_BASE) {
++        return;
++    }
++    switch (offset) {
++    case CAAM_MCFGR:
++        value &= ~MCFGR_RESETS;
++        break;
++    case CAAM_RDSTA:
++    case JR0_ORSFR:
++    case JR0_IRRIR:
++    case JR0_ORWIR:
++    case JR0_SMCSR:
++        return;
++    case JR0_IRSR:
++        s->regs[JR0_IRRIR / 4] = 0;
++        break;
++    case JR0_ORSR:
++        s->regs[JR0_ORWIR / 4] = 0;
++        s->regs[JR0_ORSFR / 4] = 0;
++        break;
++    case JR0_IRJAR:
++        caam_run_ring(s, value);
++        return;
++    case JR0_ORJRR:
++        s->regs[JR0_ORSFR / 4] -= MIN(value, s->regs[JR0_ORSFR / 4]);
++        return;
++    case JR0_SMCR:
++        caam_secure_memory_command(s, value);
++        return;
++    case JR0_SMAPR_FIRST ... JR0_SMAPR_LAST:
++        /* writing a partition's permissions claims it */
++        if ((offset & 0xf) == 4) {
++            *owners = deposit32(*owners, (offset >> 4 & 0xf) * 2, 2, 3);
++        }
++        break;
++    }
++    s->regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps caam_ops = {
++    .read = caam_read,
++    .write = caam_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* Reset leaves job ring 0 owning partition 0 with every page in it. */
++static void caam_reset(DeviceState *dev)
++{
++    Imx6CaamState *s = IMX6_CAAM(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->page_partition, 0, sizeof(s->page_partition));
++    memset(&s->drbg, 0, sizeof(s->drbg));
++    s->regs[JR0_STATUS_SMPO / 4] = 3;
++}
++
++static void caam_realize(DeviceState *dev, Error **errp)
++{
++    Imx6CaamState *s = IMX6_CAAM(dev);
++
++    if (!s->snvs) {
++        error_setg(errp, "the snvs link is not set");
++        return;
++    }
++    memory_region_init_io(&s->iomem, OBJECT(dev), &caam_ops, s,
++                          TYPE_IMX6_CAAM, IMX6_CAAM_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++}
++
++static const Property caam_properties[] = {
++    DEFINE_PROP_LINK("snvs", Imx6CaamState, snvs, TYPE_IMX7_SNVS,
++                     IMX7SNVSState *),
++};
++
++static const VMStateDescription vmstate_caam = {
++    .name = TYPE_IMX6_CAAM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, Imx6CaamState, IMX6_CAAM_SIZE / 4),
++        VMSTATE_UINT8_ARRAY(page_partition, Imx6CaamState, IMX6_CAAM_PAGES),
++        VMSTATE_UINT8_ARRAY(drbg.v, Imx6CaamState, IMX6_CAAM_DRBG_SEED),
++        VMSTATE_UINT8_ARRAY(drbg.c, Imx6CaamState, IMX6_CAAM_DRBG_SEED),
++        VMSTATE_UINT32(drbg.reseed_counter, Imx6CaamState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void caam_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = caam_realize;
++    dc->vmsd = &vmstate_caam;
++    device_class_set_legacy_reset(dc, caam_reset);
++    device_class_set_props(dc, caam_properties);
++}
++
++static const TypeInfo caam_info = {
++    .name = TYPE_IMX6_CAAM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Imx6CaamState),
++    .class_init = caam_class_init,
++};
++
++static void caam_register_types(void)
++{
++    type_register_static(&caam_info);
++}
++type_init(caam_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 26671f0..b634843 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -71,6 +71,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+   'imx7_snvs.c',
+   'imx_ccm.c',
+   'imx_gpmi_nand.c',
++  'imx6_caam.c',
+   'imx6_mmdc.c',
+   'imx6sx_tempmon.c',
+   'imx6_sdma.c',
+diff --git a/include/hw/misc/imx6_caam.h b/include/hw/misc/imx6_caam.h
+new file mode 100644
+index 0000000..8ae0a5f
+--- /dev/null
++++ b/include/hw/misc/imx6_caam.h
+@@ -0,0 +1,43 @@
++/*
++ * i.MX6UL Cryptographic Acceleration and Assurance Module
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef IMX6_CAAM_H
++#define IMX6_CAAM_H
++
++#include "hw/core/sysbus.h"
++#include "hw/misc/imx7_snvs.h"
++#include "qom/object.h"
++
++#define TYPE_IMX6_CAAM "imx6-caam"
++OBJECT_DECLARE_SIMPLE_TYPE(Imx6CaamState, IMX6_CAAM)
++
++#define IMX6_CAAM_SIZE          0x4000
++#define IMX6_CAAM_PAGES         8
++#define IMX6_CAAM_PARTITIONS    8
++#define IMX6_CAAM_PAGE_FREE     0xff
++#define IMX6_CAAM_KEY_SIZE      32
++#define IMX6_CAAM_CTX_SIZE      64
++/* seed length of the SHA-256 Hash_DRBG, NIST SP 800-90A table 2 */
++#define IMX6_CAAM_DRBG_SEED     55
++
++typedef struct Imx6CaamDrbg {
++    uint8_t v[IMX6_CAAM_DRBG_SEED];
++    uint8_t c[IMX6_CAAM_DRBG_SEED];
++    uint32_t reseed_counter;
++} Imx6CaamDrbg;
++
++struct Imx6CaamState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    IMX7SNVSState *snvs;
++    uint32_t regs[IMX6_CAAM_SIZE / 4];
++    /* partition holding each secure memory page, or IMX6_CAAM_PAGE_FREE */
++    uint8_t page_partition[IMX6_CAAM_PAGES];
++    Imx6CaamDrbg drbg;
++};
++
++#endif /* IMX6_CAAM_H */
+-- 
+2.54.0 (Apple Git-157)
+

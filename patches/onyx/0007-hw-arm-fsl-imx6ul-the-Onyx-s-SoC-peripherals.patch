@@ -1,15 +1,15 @@
-From 8436d40e0ca244c0e483ef73aa55b3a5828ac096 Mon Sep 17 00:00:00 2001
+From ece1ee41034618c0af5ceb774b40f837423859dc Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 4/5] hw/arm: fsl-imx6ul: the Onyx's SoC peripherals
+Subject: [PATCH 7/8] hw/arm: fsl-imx6ul: the Onyx's SoC peripherals
 
 The i.MX6UL peripherals the onyx needs: MMDC, GPMI/BCH, LCDIF, IOMUXC,
 ADC1, PWM8, SDMA with ECSPI and UART transfers, and peripheral USB.
 ---
  hw/arm/Kconfig              |   1 +
- hw/arm/fsl-imx6ul.c         | 159 ++++++++++++++++++++++++++++--------
- include/hw/arm/fsl-imx6ul.h |  21 +++++
- 3 files changed, 148 insertions(+), 33 deletions(-)
+ hw/arm/fsl-imx6ul.c         | 166 ++++++++++++++++++++++++++++--------
+ include/hw/arm/fsl-imx6ul.h |  23 +++++
+ 3 files changed, 155 insertions(+), 35 deletions(-)
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 4e8cc5d..6ae0563 100644
@@ -24,10 +24,10 @@ index 4e8cc5d..6ae0563 100644
      depends on TCG && ARM
      imply I2C_DEVICES
 diff --git a/hw/arm/fsl-imx6ul.c b/hw/arm/fsl-imx6ul.c
-index 225e179..579c914 100644
+index 225e179..20ce57f 100644
 --- a/hw/arm/fsl-imx6ul.c
 +++ b/hw/arm/fsl-imx6ul.c
-@@ -48,6 +48,23 @@ static void fsl_imx6ul_init(Object *obj)
+@@ -48,6 +48,24 @@ static void fsl_imx6ul_init(Object *obj)
       * CCM
       */
      object_initialize_child(obj, "ccm", &s->ccm, TYPE_IMX6UL_CCM);
@@ -35,6 +35,7 @@ index 225e179..579c914 100644
 +    object_initialize_child(obj, "sdma", &s->sdma, TYPE_IMX6_SDMA);
 +    object_initialize_child(obj, "mmdc", &s->mmdc, TYPE_IMX6_MMDC);
 +    object_initialize_child(obj, "gpmi", &s->gpmi, TYPE_IMX_GPMI_NAND);
++    object_initialize_child(obj, "caam", &s->crypto, TYPE_IMX6_CAAM);
 +
 +    object_initialize_child(obj, "usbmisc", &s->usbmisc, TYPE_IMX_USBMISC);
 +    object_initialize_child(obj, "lcdif", &s->lcdif, TYPE_IMX_LCDIF);
@@ -51,7 +52,7 @@ index 225e179..579c914 100644
  
      /*
       * SRC
-@@ -153,6 +170,14 @@ static void fsl_imx6ul_init(Object *obj)
+@@ -153,6 +171,14 @@ static void fsl_imx6ul_init(Object *obj)
      }
  }
  
@@ -66,7 +67,7 @@ index 225e179..579c914 100644
  static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
  {
      MachineState *ms = MACHINE(qdev_get_machine());
-@@ -161,6 +186,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -161,6 +187,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      int i;
      char name[NAME_SIZE];
      DeviceState *gic;
@@ -74,7 +75,7 @@ index 225e179..579c914 100644
      SysBusDevice *gicsbd;
      DeviceState *cpu;
  
-@@ -198,14 +224,17 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -198,14 +225,17 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      /*
       * MMDC
       */
@@ -96,7 +97,17 @@ index 225e179..579c914 100644
  
      /*
       * QSPI
-@@ -222,8 +251,9 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -216,14 +246,17 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+     /*
+      * CAAM
+      */
+-    create_unimplemented_device("a7mpcore-qspi", FSL_IMX6UL_CAAM_ADDR,
+-                                FSL_IMX6UL_CAAM_SIZE);
++    object_property_set_link(OBJECT(&s->crypto), "snvs", OBJECT(&s->snvs),
++                             &error_abort);
++    sysbus_realize(SYS_BUS_DEVICE(&s->crypto), &error_abort);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->crypto), 0, FSL_IMX6UL_CAAM_ADDR);
+ 
      /*
       * USBMISC
       */
@@ -108,7 +119,7 @@ index 225e179..579c914 100644
  
      /*
       * GPTs
-@@ -316,8 +346,14 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -316,8 +349,14 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      /*
       * IOMUXC
       */
@@ -125,7 +136,7 @@ index 225e179..579c914 100644
      create_unimplemented_device("iomuxc_gpr", FSL_IMX6UL_IOMUXC_GPR_ADDR,
                                  FSL_IMX6UL_IOMUXC_GPR_SIZE);
  
-@@ -510,10 +546,21 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -510,10 +549,21 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
              FSL_IMX6UL_USB2_IRQ,
          };
  
@@ -151,7 +162,7 @@ index 225e179..579c914 100644
                             qdev_get_gpio_in(gic, FSL_IMX6UL_USBn_IRQ[i]));
      }
  
-@@ -573,10 +620,42 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -573,10 +623,42 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      }
  
      /*
@@ -197,7 +208,7 @@ index 225e179..579c914 100644
  
      /*
       * SAIs (Audio SSI (Synchronous Serial Interface))
-@@ -594,7 +673,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -594,7 +676,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      }
  
      /*
@@ -206,7 +217,7 @@ index 225e179..579c914 100644
       */
      for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
          static const hwaddr FSL_IMX6UL_PWMn_ADDR[FSL_IMX6UL_NUM_PWMS] = {
-@@ -608,9 +687,11 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -608,9 +690,11 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
              FSL_IMX6UL_PWM8_ADDR,
          };
  
@@ -221,7 +232,7 @@ index 225e179..579c914 100644
      }
  
      /*
-@@ -633,31 +714,41 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -633,31 +717,41 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
                                      FSL_IMX6UL_CANn_SIZE);
      }
  
@@ -276,7 +287,7 @@ index 225e179..579c914 100644
  
      /*
       * CSU
-@@ -682,7 +773,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -682,7 +776,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      /*
       * CAAM memory
       */
@@ -285,7 +296,7 @@ index 225e179..579c914 100644
                             FSL_IMX6UL_CAAM_MEM_SIZE, &error_abort);
      memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_CAAM_MEM_ADDR,
                                  &s->caam);
-@@ -707,6 +798,8 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -707,6 +801,8 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
  }
  
  static const Property fsl_imx6ul_properties[] = {
@@ -295,10 +306,10 @@ index 225e179..579c914 100644
      DEFINE_PROP_UINT32("fec2-phy-num", FslIMX6ULState, phy_num[1], 1),
      DEFINE_PROP_BOOL("fec1-phy-connected", FslIMX6ULState, phy_connected[0],
 diff --git a/include/hw/arm/fsl-imx6ul.h b/include/hw/arm/fsl-imx6ul.h
-index 4e3209b..f7602be 100644
+index 4e3209b..996f37d 100644
 --- a/include/hw/arm/fsl-imx6ul.h
 +++ b/include/hw/arm/fsl-imx6ul.h
-@@ -18,7 +18,16 @@
+@@ -18,7 +18,17 @@
  #define FSL_IMX6UL_H
  
  #include "hw/cpu/a15mpcore.h"
@@ -312,10 +323,11 @@ index 4e3209b..f7602be 100644
 +#include "hw/misc/imx6_mmdc.h"
 +#include "hw/misc/imx6_sdma.h"
 +#include "hw/misc/imx_gpmi_nand.h"
++#include "hw/misc/imx6_caam.h"
  #include "hw/misc/imx6_src.h"
  #include "hw/misc/imx7_snvs.h"
  #include "hw/intc/imx_gpcv2.h"
-@@ -73,6 +82,10 @@ struct FslIMX6ULState {
+@@ -73,6 +83,11 @@ struct FslIMX6ULState {
      IMXEPITState       epit[FSL_IMX6UL_NUM_EPITS];
      IMXGPIOState       gpio[FSL_IMX6UL_NUM_GPIOS];
      IMX6ULCCMState     ccm;
@@ -323,10 +335,11 @@ index 4e3209b..f7602be 100644
 +    Imx6MmdcState      mmdc;
 +    Imx6SdmaState      sdma;
 +    ImxGpmiNandState  gpmi;
++    Imx6CaamState      crypto;
      IMX6SRCState       src;
      IMX7SNVSState      snvs;
      IMXGPCv2State      gpcv2;
-@@ -84,7 +97,15 @@ struct FslIMX6ULState {
+@@ -84,7 +99,15 @@ struct FslIMX6ULState {
      IMX2WdtState       wdt[FSL_IMX6UL_NUM_WDTS];
      IMXUSBPHYState     usbphy[FSL_IMX6UL_NUM_USB_PHYS];
      ChipideaState      usb[FSL_IMX6UL_NUM_USBS];

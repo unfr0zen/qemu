@@ -35,7 +35,7 @@ class OnyxTests(unittest.TestCase):
                                 self.assertEqual(reply[0], 'OK', reply)
                                 return int(reply[1], 16) if len(reply) > 1 else None
 
-                            self.assertEqual(command('readl 0x21bc460'), security)
+                            self.assertEqual(command('readl 0x21bc460') & 3, security)
                             command('writel 0x100000 0x12345678')
                             self.assertEqual(command('readl 0x100000'), 0x12345678)
                             self.assertEqual(command('readl 0x2184124') & 0x9f, 0x88)

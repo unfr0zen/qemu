@@ -4,8 +4,11 @@
 Seed env0/env1 with bootside, brightness and nlmodel=Display-4.x. Copy the
 system-config, root0 and root1 volumes verbatim, including their per-unit
 state and diamond3 firmware. No UBIFS filesystem contents are edited.
-Embed the supplied Onyx U-Boot .imx image in the NAND boot partition.
-The source is read-only and the output must not already exist.
+Embed the supplied Onyx U-Boot .imx image in the NAND boot partition, with
+the boot blocks the mask ROM finds it by. The source is read-only and the
+output must not already exist.
+
+--boot-blocks NAND writes only those boot blocks, into an image without them.
 """
 import argparse
 from pathlib import Path
@@ -21,6 +24,23 @@ ENV_SIZE = 65536
 RECORD_SIZE = 172
 LAYOUT_VOLUME = 0x7fffefff
 COPIED_VOLUMES = (b"system-config", b"root0", b"root1")
+UBOOT_OFFSETS = (0x100400, 0x280400)
+
+# The FCB as the units carry it: 2 KiB pages with 64 spare bytes, 64 pages a
+# block, BCH4 over 512-byte chunks behind 10 metadata bytes, the two U-Boot
+# copies at pages 0x200 and 0x500 (0xce pages each) and the DBBT at 0x100.
+FCB = (struct.pack("<I4s2I4x3I12x6I36x6I", 0xfffffb2a, b"FCB ", 0x01000000, 0x06193c50,
+                   2048, 2112, 64, 2, 512, 512, 2, 10, 3,
+                   0x200, 0x500, 0xce, 0xce, 0x100, 0x7e2),
+       struct.pack("<2I120x", 4, 0x800))
+# BCH40 of the two chunks above; an all-zero chunk has all-zero parity.
+FCB_PARITY = (
+    bytes.fromhex("d951270ae6d149828cfee574fd1852c7df0f37a961a988e2d32537bd5cd9780a25"
+                  "016306231b71223dd37a2ddb7f5eb58f9a501d99a467e8a9885e50af11892994"),
+    bytes.fromhex("fde1401e4299c1bf635986b2b4e0cf4e9531071014720df9776b1e4f1709ee4998"
+                  "14e89ad61036e63f512c6a901a12c29d891487984d6c9a4c748f6e01f50882d4"),
+)
+DBBT = struct.pack("<I4sI", 0, b"DBBT", 0x01000000)
 
 
 def ubi_crc(data):
@@ -107,9 +127,40 @@ def read_uboot(path):
 
 
 def write_uboot(output, image):
-    for offset in (0x100400, 0x280400):
+    for offset in UBOOT_OFFSETS:
         output.seek(offset)
         output.write(image)
+
+
+def has_boot_blocks(nand):
+    nand.seek(32 + 4)
+    fcb = nand.read(4)
+    nand.seek(4 * PEB_SIZE + 4)
+    return fcb + nand.read(4) == b"FCB DBBT"
+
+
+def write_boot_blocks(output):
+    """The mask ROM reads four FCB copies from blocks 0-3 (each a raw page:
+    32 metadata bytes, then 128-byte chunks with their parity) and four DBBT
+    copies from blocks 4-7."""
+    page = bytes(32) + b"".join(chunk + parity for chunk, parity in zip(FCB, FCB_PARITY))
+    for block in range(8):
+        output.seek(block * PEB_SIZE)
+        output.write((page if block < 4 else DBBT).ljust(2048, b"\0"))
+
+
+def rom_refusal(path, closed):
+    """Why the mask ROM would not start this NAND's U-Boot, or None."""
+    with path.open("rb") as nand:
+        if not has_boot_blocks(nand):
+            return f"{path} has no boot blocks: add them with onyx_env.py --boot-blocks"
+        nand.seek(UBOOT_OFFSETS[0])
+        address, csf = struct.unpack("<20x2I4x", nand.read(32))
+        nand.seek(UBOOT_OFFSETS[0] + max(csf - address, 0))
+        if closed and (not csf or nand.read(1) != b"\xd4"):
+            return ("closed fuses need a signed U-Boot, and this NAND's is not: "
+                    "add -machine secure-boot=off")
+    return None
 
 
 def seed(source_path, output_path, uboot_path):
@@ -184,17 +235,27 @@ def seed(source_path, output_path, uboot_path):
             output.write(block)
         for offset in copied_offsets:
             output.write(read_block(source, offset))
+        write_boot_blocks(output)
         write_uboot(output, image)
     return values
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="diamond3 logical NAND; read-only")
-    parser.add_argument("output", type=Path, help="new Onyx NAND; must not exist")
-    parser.add_argument("--uboot", type=Path, required=True, help="Onyx U-Boot .imx to embed")
+    parser.add_argument("source", type=Path, nargs="?", help="diamond3 logical NAND; read-only")
+    parser.add_argument("output", type=Path, nargs="?", help="new Onyx NAND; must not exist")
+    parser.add_argument("--uboot", type=Path, help="Onyx U-Boot .imx to embed")
+    parser.add_argument("--boot-blocks", type=Path, metavar="NAND",
+                        help="write the mask ROM's boot blocks if this image lacks them")
     args = parser.parse_args()
+    if not args.boot_blocks and not (args.source and args.output and args.uboot):
+        parser.error("source, output and --uboot are required")
     try:
+        if args.boot_blocks:
+            with args.boot_blocks.open("r+b") as nand:
+                if not has_boot_blocks(nand):
+                    write_boot_blocks(nand)
+            return
         values = seed(args.source, args.output, args.uboot)
     except (OSError, ValueError) as error:
         parser.exit(1, f"onyx-env: {error}\n")

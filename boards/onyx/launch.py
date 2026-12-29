@@ -13,6 +13,9 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import onyx_env  # noqa: E402
 
 
 def pick_port(start, reserved=()):
@@ -44,14 +47,13 @@ def launch(args):
     machine = "onyx" + (",secure-boot=off" if args.open_security else "")
     if args.boot_rom:
         machine += ",boot-rom=" + str(Path(args.boot_rom).resolve())
+    if args.sdp_image:
+        machine += ",usb-boot=on"
     command = [args.qemu, "-M", machine, "-m", "128M",
                "-drive", f"if=none,id=nand,format=raw,file={args.nand.replace(',', ',,')},"
                f"snapshot={args.snapshot}", "-parallel", "none",
                "-watchdog-action", "reset"]
     usb_socket = REPO / ".qemu" / f"onyx-sdp-{os.getpid()}.sock"
-    if args.sdp_image:
-        if not args.boot_rom:
-            raise ValueError("--sdp-image requires --boot-rom")
     usb_socket.parent.mkdir(exist_ok=True)
     usb_socket.unlink(missing_ok=True)
     command += ["-chardev", f"socket,id=onyxusb,path={usb_socket},server=on,wait=off",
@@ -203,7 +205,8 @@ def main():
                         help="emulate open SEC_CONFIG fuses for unsigned development images")
     parser.add_argument("--sdp-fit", help="FIT to load for the factory USB boot path")
     parser.add_argument("--sdp-image", help="upload an SDP loader through the mask ROM")
-    parser.add_argument("--boot-rom", help="execute a complete 96 KiB mask ROM dump")
+    parser.add_argument("--boot-rom", default=str(REPO / "roms/onyx/bootrom.bin"),
+                        help="another complete 96 KiB mask ROM dump")
     parser.add_argument("--docker", metavar="IMAGE")
     parser.add_argument("--nic", default="none",
                         help="the -nic the WiFi chip gets (empty: none added)")
@@ -213,6 +216,13 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.ui_port <= 65535:
         parser.error("--ui-port must be between 1 and 65535")
+    if "-bios" in args.extra:
+        args.boot_rom = None  # QEMU loads the file itself, in the ROM's place.
+    elif not args.sdp_image:
+        closed = not args.open_security and "secure-boot=off" not in ",".join(args.extra)
+        refusal = onyx_env.rom_refusal(Path(args.nand), closed)
+        if refusal:
+            parser.exit(1, f"onyx: {refusal}\n")
     return launch(args)
 
 

@@ -1,4 +1,4 @@
-From fdb67ce2fa8700df9c754afccca0db86a4130c11 Mon Sep 17 00:00:00 2001
+From 36d6f815e65fb58b81b4fc14f581d36084d8b2a3 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 11/21] hw/misc: i.MX6 GPMI NAND controller with APBH DMA and
@@ -9,19 +9,19 @@ backed by a NAND image of data pages: raw and ECC page reads and
 programs, erase, status, the BCH version at both offsets, channel
 semaphores, and the geometries of the i.MX6SX and i.MX6UL boards.
 ---
- hw/misc/imx_gpmi_nand.c         | 965 ++++++++++++++++++++++++++++++++
- hw/misc/meson.build             |   1 +
- include/hw/misc/imx_gpmi_nand.h | 107 ++++
- 3 files changed, 1073 insertions(+)
+ hw/misc/imx_gpmi_nand.c         | 1011 +++++++++++++++++++++++++++++++
+ hw/misc/meson.build             |    1 +
+ include/hw/misc/imx_gpmi_nand.h |  107 ++++
+ 3 files changed, 1119 insertions(+)
  create mode 100644 hw/misc/imx_gpmi_nand.c
  create mode 100644 include/hw/misc/imx_gpmi_nand.h
 
 diff --git a/hw/misc/imx_gpmi_nand.c b/hw/misc/imx_gpmi_nand.c
 new file mode 100644
-index 0000000..e0172b0
+index 0000000..d14a9eb
 --- /dev/null
 +++ b/hw/misc/imx_gpmi_nand.c
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,1011 @@
 +/*
 + * i.MX6 GPMI NAND flash controller emulation (APBH DMA + GPMI + BCH)
 + *
@@ -359,11 +359,50 @@ index 0000000..e0172b0
 +    *shift = bits % 8;
 +}
 +
++/*
++ * The boot ROM reads the firmware configuration block with a layout of its
++ * own (8 chunks of 128 bytes, BCH40, 32 bytes of metadata). Such a page is
++ * programmed raw, so the backend holds it as it is on the chip: metadata,
++ * then each chunk followed by its parity. Take the chunks out from between.
++ */
++static void gpmi_raw_layout_read(ImxGpmiNandState *s, const uint8_t *page)
++{
++    uint32_t l0 = s->bch_flash_layout[0];
++    uint32_t l1 = s->bch_flash_layout[1];
++    uint32_t chunks = extract32(l0, 24, 8) + 1;
++    uint32_t meta = extract32(l0, 16, 8);
++    uint32_t pos = meta;
++    hwaddr payload = s->g_payload;
++    uint8_t status[256] = { 0 };
++    unsigned i;
++
++    for (i = 0; i < chunks; i++) {
++        uint32_t layout = i ? l1 : l0;
++        uint32_t size = extract32(layout, 0, 10) * 4;
++        uint32_t gf = extract32(layout, 10, 1) ? 14 : 13;
++        uint32_t parity = extract32(layout, 11, 5) * 2 * gf / 8;
++
++        if (pos + size > IMX_GPMI_NAND_PAGE_SIZE) {
++            break;
++        }
++        address_space_write(&address_space_memory, payload,
++                            MEMTXATTRS_UNSPECIFIED, page + pos, size);
++        payload += size;
++        pos += size + parity;
++    }
++    address_space_write(&address_space_memory, s->g_auxiliary,
++                        MEMTXATTRS_UNSPECIFIED, page, meta);
++    address_space_write(&address_space_memory,
++                        s->g_auxiliary + ROUND_UP(meta, 4),
++                        MEMTXATTRS_UNSPECIFIED, status, chunks);
++}
++
 +static bool gpmi_page_read(ImxGpmiNandState *s)
 +{
 +    uint8_t page[IMX_GPMI_NAND_PAGE_SIZE];
 +    uint8_t aux[128];
 +    uint32_t chunks, ecc_bytes, aux_len, mark, shift, meta, parity, first;
++    uint32_t chunk;
 +
 +    if (s->blk) {
 +        if (blk_pread(s->blk, (int64_t)s->row * IMX_GPMI_NAND_PAGE_SIZE,
@@ -372,6 +411,13 @@ index 0000000..e0172b0
 +        }
 +    } else {
 +        memset(page, 0xff, sizeof(page));
++    }
++
++    chunk = extract32(s->bch_flash_layout[0], 0, 10) * 4;
++    if (chunk && chunk < 512) {
++        gpmi_raw_layout_read(s, page);
++        s->bch_status0 = 0x00 << 8;
++        return true;
 +    }
 +
 +    /*

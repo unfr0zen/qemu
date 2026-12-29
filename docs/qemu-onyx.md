@@ -34,7 +34,7 @@ which the model runs too (erase, 64-byte writes, CRC-32 of each 64 KiB);
 the device then passes raw bytes and raises the interrupt when a reply
 waits. The flash is kept in `<nand>.ncp` beside the NAND state; without
 it the chip runs the firmware the unit shipped with (1.0d824, 6.1-9's).
-`--debug` logs the frames. CAAM cryptography is not modelled.
+`--debug` logs the frames. CAAM is modelled as far as the mask ROM uses it.
 
 ## Development Linux
 
@@ -42,6 +42,7 @@ Supply a logical NAND image containing the public Onyx loader and a
 `root0` UBIFS volume with `/boot/kernel_fdt.itb`:
 
 ```sh
+python3 boards/onyx/onyx_env.py --boot-blocks /path/to/onyx-buildroot.bin
 python3 boards/onyx/launch.py --qemu qemu-src/build/qemu-system-arm \
   --nand /path/to/onyx-buildroot.bin --open-security --ui
 ```
@@ -53,36 +54,56 @@ speaks [the CI HDRC host protocol](usb-host-bridge-protocol.md).
 `--open-security` emulates open SEC_CONFIG fuses. The unchanged production
 loader then accepts an unsigned development FIT. Default security fuses
 remain closed: without a valid per-unit unlock token, the loader disconnects
-UART and retains FIT signature checks. Emulation does not authenticate HAB
-signatures or provide an unlock for physical closed devices.
+UART and retains FIT signature checks. Emulation does not provide an unlock
+for physical closed devices.
 
-`usb-boot=on` emulates the machine state the mask ROM leaves after a USB
-serial-download boot (USBPHY1_PWD bit 20 cleared), so the stock loader runs
-its factory USB boot command (`bootcmd_mfg`) exactly as it does on a device
-entered through the ROM over USB — with closed fuses and FIT signature
-checks still enforced.
+`usb-boot=on` straps the mask ROM for USB serial download. Without the ROM
+it emulates the state the ROM leaves after one (USBPHY1_PWD bit 20 cleared),
+so the stock loader runs its factory USB boot command (`bootcmd_mfg`)
+exactly as it does on a device entered through the ROM over USB, with closed
+fuses and FIT signature checks still enforced.
 
-The NAND boot stub loads the IVT image at data offset `0x100000`, sets
-boot clocks and jumps to U-Boot. It does not execute DCD or train DDR.
+## Mask ROM
 
-## Mask ROM and USB SDP
+`run.sh --onyx` and `launch.py` boot through the unit's own mask ROM,
+`roms/onyx/bootrom.bin`, at address zero. It takes the boot device from the
+straps (SRC SBMR1/SBMR2, fuses `0x450` and `0x460`), finds U-Boot by the
+boot blocks and has its HABv4 library authenticate it:
 
-A complete 96 KiB i.MX6UL ROM dump can execute at address zero:
+- Boot blocks: the FCB in NAND blocks 0-3 (a raw page with BCH40 parity),
+  the DBBT in blocks 4-7. NAND dumps often lack them; `run.sh` adds them to
+  its working copy, `onyx_env.py --boot-blocks NAND` to any image.
+- Closed fuses (the default) need a U-Boot signed with the stock keys: the
+  machine's fuses carry the SHA-256 of their table. The ROM refuses any
+  other, and `launch.py` says so before starting one without a signature.
+  `-machine secure-boot=off` opens the fuses.
+- HAB uses the SNVS security state and CAAM (SHA, RNG, secure memory). It
+  logs two warnings, for the AES-CCM and blob self tests of encrypted boot,
+  which CAAM does not model.
+
+`BOOT_CFG` (`0x1090`: raw NAND, 64 pages per block, three row address
+cycles, a search over four FCBs) is inferred from the units' boot blocks,
+not read from a unit.
+
+`-bios FILE.imx`, and `-M onyx` without `boot-rom=`, use the machine's stub:
+it loads the IVT image (at NAND data offset `0x100000`), sets boot clocks
+and jumps to U-Boot. It does not execute DCD, train DDR or check signatures.
+
+### USB SDP
 
 ```sh
 python3 boards/onyx/launch.py --qemu qemu-src/build/qemu-system-arm \
   --nand /path/to/onyx-buildroot.bin --open-security --ui \
-  --boot-rom /path/to/onyx-rom.bin \
   --sdp-image /path/to/u-boot-sdp-5.8d44-onyx-0NUR.hab \
   --sdp-fit /path/to/kernel_fdt.itb
 ```
 
-The ROM enumerates as Freescale `15a2:007d` and processes the host's USB
+`--sdp-image` straps the machine for serial download (`usb-boot=on`). The
+ROM enumerates as Freescale `15a2:007d` and processes the host's USB
 HID SDP commands. The host loads the FIT at `0x83000000`, uploads the
 loader unchanged to its IVT address, and asks the ROM to jump. U-Boot
 selects its factory USB boot command; the FIT's initramfs attaches UBI
-and mounts the NAND root. The ROM dump, loader and NAND images stay external.
-ROM NAND boot with FCB/ECC and closed-device HAB verification are unsupported.
+and mounts the NAND root. The loader and NAND images stay external.
 
 ## Stock firmware
 

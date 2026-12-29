@@ -1,4 +1,5 @@
 """Firmware-free Onyx DDR, thermal and NAND protocol checks."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,7 +98,8 @@ class OnyxHardwareTests(unittest.TestCase):
 
     def test_fuses_and_temperature(self):
         self.assertEqual(self.read(0x021bc420), 0x51454d55)
-        self.assertEqual(self.read(0x021bc460), 2)
+        # SEC_CONFIG closed, BT_FUSE_SEL
+        self.assertEqual(self.read(0x021bc460), 0x12)
         self.assertEqual(self.read(0x021bc4e0), 1500 << 20)
         self.write(0x020c8188, 1)
         self.write(0x020c8184, 2)
@@ -106,7 +108,52 @@ class OnyxHardwareTests(unittest.TestCase):
         self.assertFalse(self.read(0x020c8180) & 4)
         self.monitor("system_reset")
         self.assertEqual(self.read(0x020c8180), 1)
-        self.assertEqual(self.read(0x021bc460), 2)
+        self.assertEqual(self.read(0x021bc460), 0x12)
+
+    def test_boot_straps(self):
+        self.assertEqual(self.read(0x020d8004), 0x1090)
+        self.assertEqual(self.read(0x020d801c), 0x12)
+        self.write(0x020d8004, 0)
+        self.assertEqual(self.read(0x020d8004), 0x1090)
+
+    def test_caam_follows_the_security_state(self):
+        def states():
+            return self.read(0x020cc014) >> 8 & 0xf, self.read(0x02140fd4) >> 8 & 3
+
+        self.assertEqual(states(), (0x9, 0))
+        self.write(0x020cc004, 1)
+        self.assertEqual(states(), (0xd, 2))
+        self.write(0x020cc004, 1 << 8)
+        self.assertEqual(states(), (0x3, 3))
+        self.monitor("system_reset")
+        self.assertEqual(states(), (0x9, 0))
+
+    def run_caam_job(self, *descriptor):
+        for i, word in enumerate(descriptor):
+            self.write(0x80001000 + i * 4, word)
+        self.write(0x80002000, 0x80001000)
+        for register, value in ((0x04, 0x80002000), (0x0c, 1),
+                                (0x24, 0x80002010), (0x2c, 1), (0x1c, 1)):
+            self.write(0x02141000 + register, value)
+        self.assertEqual(self.read(0x0214103c), 1)
+        self.assertEqual(self.read(0x80002010), 0x80001000)
+        self.write(0x02141034, 1)
+        self.assertEqual(self.read(0x0214103c), 0)
+        return self.read(0x80002014)
+
+    def test_caam_sha256_of_a_scattered_message(self):
+        for i, word in enumerate(struct.unpack("<4I", b"nest thermostat!")):
+            self.write(0x80003000 + (i // 2) * 0x100 + (i % 2) * 4, word)
+        for i, word in enumerate((0, 0x80003000, 8, 0, 0, 0x80003100, 8 | 1 << 30, 0)):
+            self.write(0x80004000 + i * 4, word)
+        status = self.run_caam_job(0xb0800007, 0x8443000c, 0x25540000, 0x80004000, 16,
+                                   0x54200020, 0x80005000)
+        self.assertEqual(status, 0)
+        digest = struct.pack("<8I", *(self.read(0x80005000 + i * 4) for i in range(8)))
+        self.assertEqual(digest, hashlib.sha256(b"nest thermostat!").digest())
+
+    def test_caam_rejects_an_unknown_command(self):
+        self.assertEqual(self.run_caam_job(0xb0800002, 0x8210080e), 0x40000104)
 
     def test_iomux_readback_and_reset(self):
         for address, value in ((0x020e0084, 5), (0x020e0088, 5),

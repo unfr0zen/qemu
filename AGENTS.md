@@ -2,7 +2,7 @@
 
 Guidance for coding agents working in this repository.
 
-QEMU machines that boot the stock firmware of Nest Learning Thermostats from a user-supplied NAND image: `-M diamond3` (i.MX6SoloX), `-M j49` (TI AM3703), and development Linux support for `-M onyx` (Nest Thermostat E, i.MX6UL). The user-supplied Diamond3 mask ROM is tracked at `roms/diamond3/bootrom.bin`. NAND images, signed U-Boot and other firmware remain external and must not be added.
+QEMU machines that boot the stock firmware of Nest Learning Thermostats from a user-supplied NAND image: `-M diamond3` (i.MX6SoloX), `-M j49` (TI AM3703), and development Linux support for `-M onyx` (Nest Thermostat E, i.MX6UL). The user-supplied mask ROMs are tracked at `roms/diamond3/bootrom.bin` and `roms/onyx/bootrom.bin`. NAND images, signed U-Boot and other firmware remain external and must not be added.
 
 ## Commands
 
@@ -44,7 +44,7 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 - diamond3: i.MX6SX SoC container + `diamond3` machine, GPMI NAND/BCH, a boot-ROM stub that loads U-Boot from NAND (applies the IVT's DCD), LCDIF, Vivante GC400T GPU (software 3D pipeline), BCM43341 SDIO Wi-Fi, vf610 ADC magwheel, PWM piezo, EM357 Thread radio SPI.
 - j49: OMAP3 peripherals (INTC, GP timers, PRCM, GPMC+BCH4 NAND, TPS65921, UART, I2C, GPIO, WDT, MMCHS, McSPI, SDMA, DSS with its RFBI) + `j49` machine with either Display-2.11 panel (`lcd-panel`: Tianma or Renesas R61529A1), WL1271 Wi-Fi, ADBS-A320 ring sensor.
 
-- onyx: i.MX6UL with MMDC, GPMI/BCH, LCDIF, LM3695, GPIO button, peripheral USB, SDMA (ECSPI and UART transfers) ADC1 (battery, ring Hall pair) PWM8 (piezo), the BCM43341 WiFi on usdhc2 and the OpenThread NCP's SPI port (`spinel-ncp`) on ECSPI4; `ui/backplate.py --board onyx` on UART3. Closed fuses are the default; `secure-boot=off` selects open development fuses. An optional mask ROM can load the public SDP U-Boot over USB.
+- onyx: i.MX6UL with MMDC, GPMI/BCH, LCDIF, LM3695, GPIO button, peripheral USB, SDMA (ECSPI and UART transfers) ADC1 (battery, ring Hall pair) PWM8 (piezo), the BCM43341 WiFi on usdhc2 and the OpenThread NCP's SPI port (`spinel-ncp`) on ECSPI4; `ui/backplate.py --board onyx` on UART3. Closed fuses are the default; `secure-boot=off` selects open development fuses. `run.sh --onyx` boots through the mask ROM (`boot-rom=`): NAND boot blocks, HAB on CAAM/SNVS, or SDP over USB.
 
 **Host side (Python, standard library only)** — QEMU exposes chardevs and QMP over sockets; these processes are the "rest of the hardware":
 
@@ -57,13 +57,13 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 - `ui/spinel_ncp.py` — the onyx's OpenThread spinel NCP application behind the `spinel-ncp` device's chardev (SPI headers in QEMU, spinel here).
 - `ui/mcp_server.py` — MCP server (`nest` in `.mcp.json`) wrapping ui.py's HTTP API: screenshots, recordings (ffmpeg if present), inputs, console, files, clock, backplate, QMP. Requires a running `./run.sh --ui`.
 - `scripts/skip-setup.py` — standalone helper: skip OOB setup on a running unit.
-- `boards/<machine>/` — host code for one board only: `j49/j49_env.py` (read/edit the j49 U-Boot env on a raw NAND with fresh BCH4 ECC), `diamond/diamond_radio.py` (diamond CC2530 UART2 endpoint). `onyx/onyx_env.py` constructs the working NAND with embedded U-Boot and selected volumes, without editing UBIFS contents; `onyx/launch.py` supervises NAND boot and the serial/QMP UI. Shared helpers take `--board` instead.
+- `boards/<machine>/` — host code for one board only: `j49/j49_env.py` (read/edit the j49 U-Boot env on a raw NAND with fresh BCH4 ECC), `diamond/diamond_radio.py` (diamond CC2530 UART2 endpoint). `onyx/onyx_env.py` constructs the working NAND with embedded U-Boot and selected volumes, without editing UBIFS contents, and writes the mask ROM's boot blocks (`--boot-blocks`); `onyx/launch.py` supervises NAND boot and the serial/QMP UI. Shared helpers take `--board` instead.
 
 `--nlclient FILE` execs `../nlclient/tools/run_ui_test.py`, a sibling repo not in this tree.
 
 ## Docs
 
-- `docs/qemu-onyx.md` — Nest Thermostat E (`onyx`) NAND/Linux development boot and mask-ROM USB SDP.
+- `docs/qemu-onyx.md` — Nest Thermostat E (`onyx`) NAND/Linux boot through the mask ROM, and its USB SDP.
 - `docs/qemu.md`, `docs/qemu-j49.md` — usage, NAND state, network, pre-boot, hardware model, debugging (`-d unimp`, gdb, symbol recovery), not-yet-modelled list.
 - `docs/spec-flintstone.md`, `docs/spec-j49.md` — board memory maps and peripherals.
 - `docs/nand-image.md` — image formats (diamond3: 512 MiB logical, data pages only; j49: raw 2048+64 OOB pages) and partition layout.

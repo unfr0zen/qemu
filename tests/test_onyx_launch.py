@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,15 @@ launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 
 
+def synthetic_nand(signed=True):
+    """An image without boot blocks: U-Boot's IVT, with a CSF when signed."""
+    image = bytearray(b"\xff" * 0x100800)
+    struct.pack_into("<8I", image, 0x100400, 0x402000d1, 0, 0, 0, 0, 0x807ff400,
+                     0x807ff440 if signed else 0, 0)
+    image[0x100440] = 0xd4
+    return bytes(image)
+
+
 class OnyxLaunchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -30,9 +40,10 @@ class OnyxLaunchTests(unittest.TestCase):
         (self.repo / ".qemu/onyx").mkdir(parents=True)
         (self.repo / "ui").mkdir()
         shutil.copy(REPO / "run.sh", self.repo / "run.sh")
-        shutil.copy(REPO / "boards/onyx/launch.py", self.repo / "boards/onyx/launch.py")
+        for name in ("launch.py", "onyx_env.py"):
+            shutil.copy(REPO / "boards/onyx" / name, self.repo / "boards/onyx" / name)
         self.nand = self.repo / ".qemu/onyx/nand-state.bin"
-        self.nand.write_bytes(b"synthetic NAND")
+        self.nand.write_bytes(synthetic_nand())
         self.qemu = self.repo / "qemu-src/build/qemu-system-arm"
         self.qemu.write_text(
             f"#!{sys.executable}\nimport json, os, pathlib, sys, time\n"
@@ -94,7 +105,8 @@ class OnyxLaunchTests(unittest.TestCase):
         result = self.run_sh("--onyx", "-d", "guest_errors")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = json.loads(self.capture.read_text())
-        self.assertEqual(args[:4], ['-M', 'onyx', '-m', '128M'])
+        rom = self.repo.resolve() / 'roms/onyx/bootrom.bin'
+        self.assertEqual(args[:4], ['-M', f'onyx,boot-rom={rom}', '-m', '128M'])
         self.assertIn(f'if=none,id=nand,format=raw,file={self.nand},snapshot=off', args)
         self.assertIn('-nographic', args)
         self.assertEqual(args[args.index('-watchdog-action') + 1], 'reset')
@@ -127,11 +139,28 @@ class OnyxLaunchTests(unittest.TestCase):
     def test_machine_alias_and_seed(self):
         self.nand.unlink()
         source = self.repo / 'source.bin'
-        source.write_bytes(b'synthetic seed')
+        source.write_bytes(synthetic_nand())
         result = self.run_sh('--machine', 'onyx', '--nand', str(source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.nand.read_bytes(), source.read_bytes())
+        self.assertEqual(source.read_bytes(), synthetic_nand())
+        self.assertEqual(self.nand.read_bytes()[0x100000:], source.read_bytes()[0x100000:])
+        with self.nand.open('rb') as nand:
+            self.assertTrue(launcher.onyx_env.has_boot_blocks(nand))
         self.assertFalse(Path(str(self.nand) + '.backplate').exists())
+
+    def test_unsigned_uboot_needs_open_fuses(self):
+        self.nand.write_bytes(synthetic_nand(signed=False))
+        result = self.run_sh('--onyx')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('secure-boot=off', result.stderr)
+        self.assertFalse(self.capture.exists())
+        result = self.run_sh('--onyx', '-machine', 'secure-boot=off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bios_replaces_the_rom(self):
+        result = self.run_sh('--onyx', '-bios', 'u-boot.imx')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.capture.read_text())[1], 'onyx')
 
     def test_snapshot_and_icount(self):
         result = self.run_sh('--onyx', '--nand', str(self.nand),

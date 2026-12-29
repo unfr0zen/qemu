@@ -1,7 +1,7 @@
-From f3b9b6e3a24db988293b6242db73a724be9d0618 Mon Sep 17 00:00:00 2001
+From 818195a99bf4fe7c86a100d91364897a58e4c603 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 2/5] hw/misc: i.MX6UL IOMUXC
+Subject: [PATCH 2/8] hw/misc: i.MX6UL IOMUXC
 
 The i.MX6UL IOMUXC's UART pad routing.
 ---

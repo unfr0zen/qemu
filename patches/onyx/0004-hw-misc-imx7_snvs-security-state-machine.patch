@@ -1,0 +1,135 @@
+From 9dda4f1c0f24bc04c8bbf9499c6e63db40f3701e Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:12:33 -0500
+Subject: [PATCH 4/8] hw/misc: imx7_snvs: security state machine
+
+Model HPCOMR and the state HPSR reports: check after reset, then trusted
+and secure as software steps it, non-secure or failed on a software
+violation. The i.MX6UL boot ROM moves it while it authenticates an image.
+---
+ hw/misc/imx7_snvs.c         | 41 ++++++++++++++++++++++++++++++++++++-
+ include/hw/misc/imx7_snvs.h | 17 +++++++++++++++
+ 2 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/imx7_snvs.c b/hw/misc/imx7_snvs.c
+index 6a8733d..a0b866d 100644
+--- a/hw/misc/imx7_snvs.c
++++ b/hw/misc/imx7_snvs.c
+@@ -28,11 +28,13 @@
+ 
+ static const VMStateDescription vmstate_imx7_snvs = {
+     .name = TYPE_IMX7_SNVS,
+-    .version_id = 1,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT64(tick_offset, IMX7SNVSState),
+         VMSTATE_UINT64(lpcr, IMX7SNVSState),
++        VMSTATE_UINT32_V(hpcomr, IMX7SNVSState, 2),
++        VMSTATE_UINT32_V(ssm_state, IMX7SNVSState, 2),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -59,6 +61,12 @@ static uint64_t imx7_snvs_read(void *opaque, hwaddr offset, unsigned size)
+     case SNVS_LPCR:
+         ret = s->lpcr;
+         break;
++    case SNVS_HPCOMR:
++        ret = s->hpcomr;
++        break;
++    case SNVS_HPSR:
++        ret = s->ssm_state << SNVS_HPSR_SSM_STATE_SHIFT;
++        break;
+     }
+ 
+     trace_imx7_snvs_read(offset, ret, size);
+@@ -71,6 +79,34 @@ static void imx7_snvs_reset(DeviceState *dev)
+     IMX7SNVSState *s = IMX7_SNVS(dev);
+ 
+     s->lpcr = 0;
++    s->hpcomr = 0;
++    s->ssm_state = SNVS_SSM_CHECK;
++}
++
++/*
++ * The security state machine as software drives it: SSM_ST steps from
++ * check to trusted to secure, a software violation drops to non-secure
++ * and a fatal one to the fail state.
++ */
++static void imx7_snvs_command(IMX7SNVSState *s, uint32_t v)
++{
++    s->hpcomr = v & ~(SNVS_HPCOMR_SSM_ST | SNVS_HPCOMR_SW_SV |
++                      SNVS_HPCOMR_SW_FSV);
++    if (v & SNVS_HPCOMR_SW_FSV) {
++        s->ssm_state = SNVS_SSM_SOFT_FAIL;
++    } else if (v & SNVS_HPCOMR_SW_SV) {
++        if (s->ssm_state == SNVS_SSM_CHECK) {
++            s->ssm_state = SNVS_SSM_NON_SECURE;
++        } else if (s->ssm_state != SNVS_SSM_NON_SECURE) {
++            s->ssm_state = SNVS_SSM_SOFT_FAIL;
++        }
++    } else if (v & SNVS_HPCOMR_SSM_ST) {
++        if (s->ssm_state == SNVS_SSM_CHECK) {
++            s->ssm_state = SNVS_SSM_TRUSTED;
++        } else if (s->ssm_state == SNVS_SSM_TRUSTED) {
++            s->ssm_state = SNVS_SSM_SECURE;
++        }
++    }
+ }
+ 
+ static void imx7_snvs_write(void *opaque, hwaddr offset,
+@@ -87,6 +123,9 @@ static void imx7_snvs_write(void *opaque, hwaddr offset,
+     }
+ 
+     switch (offset) {
++    case SNVS_HPCOMR:
++        imx7_snvs_command(s, v);
++        break;
+     case SNVS_LPSRTCMR:
+         new_value = deposit64(snvs_count, 32, 32, v);
+         break;
+diff --git a/include/hw/misc/imx7_snvs.h b/include/hw/misc/imx7_snvs.h
+index 90f69a6..f6bb138 100644
+--- a/include/hw/misc/imx7_snvs.h
++++ b/include/hw/misc/imx7_snvs.h
+@@ -18,6 +18,11 @@
+ 
+ 
+ enum IMX7SNVSRegisters {
++    SNVS_HPCOMR = 0x04,
++    SNVS_HPCOMR_SSM_ST = BIT(0),  /* step the security state machine */
++    SNVS_HPCOMR_SW_SV  = BIT(8),  /* software security violation */
++    SNVS_HPCOMR_SW_FSV = BIT(9),  /* fatal software security violation */
++    SNVS_HPSR = 0x14,
+     SNVS_LPCR = 0x38,
+     SNVS_LPCR_TOP   = BIT(6),
+     SNVS_LPCR_DP_EN = BIT(5),
+@@ -25,6 +30,16 @@ enum IMX7SNVSRegisters {
+     SNVS_LPSRTCLR = 0x054, /* Secure Real Time Counter LSB Register */
+ };
+ 
++#define SNVS_HPSR_SSM_STATE_SHIFT 8
++
++enum IMX7SNVSSecurityState {
++    SNVS_SSM_SOFT_FAIL  = 0x3,
++    SNVS_SSM_CHECK      = 0x9,
++    SNVS_SSM_NON_SECURE = 0xb,
++    SNVS_SSM_TRUSTED    = 0xd,
++    SNVS_SSM_SECURE     = 0xf,
++};
++
+ #define TYPE_IMX7_SNVS "imx7.snvs"
+ OBJECT_DECLARE_SIMPLE_TYPE(IMX7SNVSState, IMX7_SNVS)
+ 
+@@ -36,6 +51,8 @@ struct IMX7SNVSState {
+ 
+     uint64_t tick_offset;
+     uint64_t lpcr;
++    uint32_t hpcomr;
++    uint32_t ssm_state;
+ };
+ 
+ #endif /* IMX7_SNVS_H */
+-- 
+2.54.0 (Apple Git-157)
+

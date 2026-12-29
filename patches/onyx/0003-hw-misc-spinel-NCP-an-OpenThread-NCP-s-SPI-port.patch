@@ -1,7 +1,7 @@
-From 586555c2f70092cea97bb0c96fec5d22a997edc9 Mon Sep 17 00:00:00 2001
+From 598d61ee07430b8ee62b9bd9b119e7113bee3d24 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 3/5] hw/misc: spinel NCP, an OpenThread NCP's SPI port
+Subject: [PATCH 3/8] hw/misc: spinel NCP, an OpenThread NCP's SPI port
 
 An OpenThread NCP's SPI port: the SPI headers here, the spinel
 application behind a chardev.

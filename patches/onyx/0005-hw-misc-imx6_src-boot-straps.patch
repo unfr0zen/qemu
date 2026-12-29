@@ -1,0 +1,78 @@
+From 00d0ea83544932e90003f900fef6630b9f5f3955 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:12:33 -0500
+Subject: [PATCH 5/8] hw/misc: imx6_src: boot straps
+
+SBMR1 and SBMR2 latch the boot configuration at reset and are read-only.
+Let the board set them, for a boot ROM to read.
+---
+ hw/misc/imx6_src.c         | 14 ++++++++++++++
+ include/hw/misc/imx6_src.h |  2 ++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/hw/misc/imx6_src.c b/hw/misc/imx6_src.c
+index 8d2c417..2aa3b31 100644
+--- a/hw/misc/imx6_src.c
++++ b/hw/misc/imx6_src.c
+@@ -17,6 +17,7 @@
+ #include "qemu/module.h"
+ #include "target/arm/arm-powerctl.h"
+ #include "hw/core/cpu.h"
++#include "hw/core/qdev-properties.h"
+ #include "trace.h"
+ 
+ static const char *imx6_src_reg_name(uint32_t reg)
+@@ -84,6 +85,8 @@ static void imx6_src_reset(DeviceState *dev)
+     s->regs[SRC_SCR] = 0x521;
+     s->regs[SRC_SRSR] = 0x1;
+     s->regs[SRC_SIMR] = 0x1F;
++    s->regs[SRC_SBMR1] = s->sbmr1;
++    s->regs[SRC_SBMR2] = s->sbmr2;
+ }
+ 
+ static uint64_t imx6_src_read(void *opaque, hwaddr offset, unsigned size)
+@@ -241,6 +244,10 @@ static void imx6_src_write(void *opaque, hwaddr offset, uint64_t value,
+         }
+         s->regs[index] = current_value;
+         break;
++    case SRC_SBMR1:
++    case SRC_SBMR2:
++        /* Read-only: the boot mode and boot configuration straps. */
++        break;
+     default:
+         s->regs[index] = current_value;
+         break;
+@@ -273,10 +280,17 @@ static void imx6_src_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+ }
+ 
++static const Property imx6_src_properties[] = {
++    /* What the boot straps and fuses latch into SBMR1 and SBMR2 at reset. */
++    DEFINE_PROP_UINT32("sbmr1", IMX6SRCState, sbmr1, 0),
++    DEFINE_PROP_UINT32("sbmr2", IMX6SRCState, sbmr2, 0),
++};
++
+ static void imx6_src_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++    device_class_set_props(dc, imx6_src_properties);
+     dc->realize = imx6_src_realize;
+     device_class_set_legacy_reset(dc, imx6_src_reset);
+     dc->vmsd = &vmstate_imx6_src;
+diff --git a/include/hw/misc/imx6_src.h b/include/hw/misc/imx6_src.h
+index 801b5b6..f2e6190 100644
+--- a/include/hw/misc/imx6_src.h
++++ b/include/hw/misc/imx6_src.h
+@@ -69,6 +69,8 @@ struct IMX6SRCState {
+ 
+     uint32_t regs[SRC_MAX];
+ 
++    uint32_t sbmr1;
++    uint32_t sbmr2;
+ };
+ 
+ #endif /* IMX6_SRC_H */
+-- 
+2.54.0 (Apple Git-157)
+

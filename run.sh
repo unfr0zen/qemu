@@ -413,6 +413,8 @@ if [ -n "$ssh_port" ]; then
 fi
 if [ "$machine" = onyx ]; then
     tag="imx6-qemu-build:$(shasum -a 256 "$script_path/docker/Dockerfile" | cut -c1-12)"
+    # Every boot runs the mask ROM, which finds U-Boot by the boot blocks.
+    python3 "$script_path/boards/onyx/onyx_env.py" --boot-blocks "$NAND" || exit 1
     # The pre-boot (root / nest, root over ssh, quiet console, display on,
     # the backplate's wiring as the saved one)
     # drives U-Boot's prompt and a shell on the console. Closed fuses
@@ -421,14 +423,15 @@ if [ "$machine" = onyx ]; then
     if [ "$provision" = 1 ]; then
         onyx_sleep=""
         [ "$sleep" = 1 ] && onyx_sleep="--sleep"
-        onyx_pre="-M onyx,secure-boot=off -m 128M -nographic -nic none -parallel none -watchdog-action none"
+        onyx_machine="onyx,secure-boot=off,boot-rom=$script_path/roms/onyx/bootrom.bin"
+        onyx_pre="-m 128M -nographic -nic none -parallel none -watchdog-action none"
         if [ "$builddir" = build-docker ] || [ "$QEMU_FORCE_DOCKER" = 1 ]; then
             python3 "$script_path/scripts/provision.py" --onyx $onyx_sleep -- \
                 docker run --rm -i --init -v "$repo_root:$repo_root" \
-                -w "$repo_root" "$tag" "$QEMU" $onyx_pre \
+                -w "$repo_root" "$tag" "$QEMU" -M "$onyx_machine" $onyx_pre \
                 -drive if=none,id=nand,format=raw,file="$NAND",snapshot=off
         else
-            python3 "$script_path/scripts/provision.py" --onyx $onyx_sleep -- "$QEMU" $onyx_pre \
+            python3 "$script_path/scripts/provision.py" --onyx $onyx_sleep -- "$QEMU" -M "$onyx_machine" $onyx_pre \
                 -drive if=none,id=nand,format=raw,file="$NAND",snapshot=off
         fi || echo "provision: booting the unit as it is" >&2
     fi

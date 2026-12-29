@@ -78,6 +78,12 @@ class OnyxEnvironmentTests(unittest.TestCase):
         struct.pack_into(">I", record, 168, onyx_env.ubi_crc(record[:168]))
         return record
 
+    def test_fcb_checksum(self):
+        data = b"".join(onyx_env.FCB)
+        self.assertEqual([len(chunk) for chunk in onyx_env.FCB], [128, 128])
+        self.assertEqual([len(parity) for parity in onyx_env.FCB_PARITY], [65, 65])
+        self.assertEqual(struct.unpack_from("<I", data)[0], ~sum(data[4:]) & 0xffffffff)
+
     def test_seed_copies_selected_volumes_without_editing_filesystems(self):
         with tempfile.TemporaryDirectory() as directory:
             source, output = (Path(directory) / name for name in ("source.bin", "onyx.bin"))
@@ -109,6 +115,7 @@ class OnyxEnvironmentTests(unittest.TestCase):
                                       b"nlmodel": b"Display-4.x"})
             self.assertEqual(output.stat().st_size, onyx_env.NAND_SIZE)
             with output.open("rb") as stream:
+                self.assertTrue(onyx_env.has_boot_blocks(stream))
                 for offset in (0x100400, 0x280400):
                     stream.seek(offset)
                     self.assertEqual(stream.read(0x1000), self.uboot_image())

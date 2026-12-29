@@ -1,7 +1,7 @@
-From d06880ce789997f4abcd7be25b59f378ad92db65 Mon Sep 17 00:00:00 2001
+From d9c32f8c52b46fa2217665345ba4a742d369fcad Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 5/5] hw/arm: onyx machine
+Subject: [PATCH 8/8] hw/arm: onyx machine
 
 The Nest Thermostat E ('onyx'): memory, NAND and board identity, U-Boot
 from the NAND boot partition, development Linux and mask ROM USB boot,
@@ -9,10 +9,10 @@ the boot UART and LPDDR2, ADC1 for the battery and ring, the piezo on
 PWM8, the BCM43341 on usdhc2 and the Thread radio on ECSPI4.
 ---
  MAINTAINERS        |   5 +
- hw/arm/Kconfig     |   9 ++
+ hw/arm/Kconfig     |   9 +
  hw/arm/meson.build |   1 +
- hw/arm/onyx.c      | 395 +++++++++++++++++++++++++++++++++++++++++++++
- 4 files changed, 410 insertions(+)
+ hw/arm/onyx.c      | 428 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 443 insertions(+)
  create mode 100644 hw/arm/onyx.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
@@ -65,10 +65,10 @@ index 200901b..1f429d1 100644
    'xen-stubs.c',
 diff --git a/hw/arm/onyx.c b/hw/arm/onyx.c
 new file mode 100644
-index 0000000..b6de5fe
+index 0000000..40b6545
 --- /dev/null
 +++ b/hw/arm/onyx.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,428 @@
 +/*
 + * Nest Thermostat E (Onyx), i.MX6UL.
 + *
@@ -115,6 +115,25 @@ index 0000000..b6de5fe
 +#define ONYX_FW_IVT_OFF  0x400
 +#define ONYX_FW_MAX_SIZE 0x180000
 +
++/*
++ * BOOT_CFG1-4, fuse 0x450 and SBMR1: raw NAND, 64 pages per block, three
++ * row address cycles, one chip, and an FCB search over four blocks, which
++ * is how the unit's NAND is written (an FCB in blocks 0-3, the DBBT next).
++ */
++#define ONYX_BOOT_CFG 0x1090
++/* SBMR2 mirrors SEC_CONFIG (closed: 2) and BT_FUSE_SEL of fuse 0x460. */
++#define SEC_CONFIG_CLOSED 2
++#define SBMR2_BT_FUSE_SEL BIT(4)
++#define SBMR2_BOOT_MODE_SERIAL BIT(24)
++
++/* SHA-256 of the key table the stock U-Boot is signed with, fuse bank 3 */
++static const uint8_t onyx_srk_hash[] = {
++    0x6e, 0xd4, 0x2d, 0x88, 0x89, 0x04, 0xd0, 0xdd,
++    0x77, 0xa2, 0x18, 0xdd, 0xae, 0x7d, 0x60, 0x43,
++    0xe6, 0xe7, 0xf1, 0xd4, 0xe4, 0xe2, 0x68, 0x26,
++    0xa9, 0xfd, 0x3a, 0x57, 0x55, 0xc9, 0x8c, 0xec,
++};
++
 +static void onyx_boot(void *opaque)
 +{
 +    MachineState *machine = opaque;
@@ -124,7 +143,6 @@ index 0000000..b6de5fe
 +    gsize len;
 +    uint32_t start, entry;
 +
-+    cpu_reset(first_cpu);
 +    /* Boot-ROM clock setup: 792 MHz PLL, divided by two by U-Boot. */
 +    soc->ccm.analog[CCM_ANALOG_PLL_ARM] = BIT(31) | BIT(13) | 66;
 +    soc->ccm.analog[USB_ANALOG_DIGPROG] = 0x00640002;
@@ -201,6 +219,8 @@ index 0000000..b6de5fe
 +        object_resolve_path_component(OBJECT(machine), "soc"));
 +
 +    qemu_devices_reset(type);
++    /* Nothing else resets the CPU: there is no arm_load_kernel(). */
++    cpu_reset(first_cpu);
 +    soc->ccm.analog[USB_ANALOG_DIGPROG] = 0x00640002;
 +    /* The active-low front button is released at reset. */
 +    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->gpio[1]), 8), 1);
@@ -301,6 +321,14 @@ index 0000000..b6de5fe
 +    soc = qdev_new(TYPE_FSL_IMX6UL);
 +    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
 +    qdev_prop_set_bit(soc, "usb0-peripheral", true);
++    qdev_prop_set_uint32(DEVICE(&FSL_IMX6UL(soc)->src), "sbmr1",
++                         ONYX_BOOT_CFG);
++    qdev_prop_set_uint32(DEVICE(&FSL_IMX6UL(soc)->src), "sbmr2",
++                         SBMR2_BT_FUSE_SEL |
++                         (ONYX_MACHINE(machine)->secure_boot ?
++                          SEC_CONFIG_CLOSED : 0) |
++                         (ONYX_MACHINE(machine)->usb_boot ?
++                          SBMR2_BOOT_MODE_SERIAL : 0));
 +    /*
 +     * ADC1 (nestlabs,vf610-adc-magwheel): Hall pair on channels 7 and 6,
 +     * adc-div-battery on channel 4 behind a 169k/124k divider and the
@@ -355,8 +383,13 @@ index 0000000..b6de5fe
 +    fuses = memory_region_get_ram_ptr(&FSL_IMX6UL(soc)->ocotp);
 +    stl_le_p(fuses + 0x410, 0x00000001);
 +    stl_le_p(fuses + 0x420, 0x51454d55);
-+    stl_le_p(fuses + 0x460, ONYX_MACHINE(machine)->secure_boot ? 2 : 0);
++    stl_le_p(fuses + 0x450, ONYX_BOOT_CFG);
++    stl_le_p(fuses + 0x460, SBMR2_BT_FUSE_SEL |
++             (ONYX_MACHINE(machine)->secure_boot ? SEC_CONFIG_CLOSED : 0));
 +    stl_le_p(fuses + 0x4e0, 1500U << 20);
++    for (int i = 0; i < sizeof(onyx_srk_hash); i += 4) {
++        memcpy(fuses + 0x580 + i * 4, onyx_srk_hash + i, 4);
++    }
 +    memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
 +                                machine->ram);
 +    /* The 128 MiB LPDDR2 repeats in the board's 256 MiB CS0 window. */
