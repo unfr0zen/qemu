@@ -72,6 +72,7 @@ def launch(args):
     container = f"onyx-{os.getpid()}"
     docker = ["docker", "run", "--rm", "--init", "--name", container,
               "-v", f"{REPO}:{REPO}", "-w", str(REPO)]
+    # UART2 has the machine's own Bluetooth radio, so -serial leaves it out.
     # The backplate (sensor) MCU on UART3, /dev/ttysensormcu0: ui/backplate.py.
     bind = "0.0.0.0" if args.docker else "127.0.0.1"
     bp = pick_port(8110)
@@ -92,7 +93,7 @@ def launch(args):
              "--serial", f"tcp:127.0.0.1:{ncp}", "--flash", args.nand + ".ncp",
              "--parent", str(os.getpid())]
     if not args.ui:
-        command += ["-nographic", "-serial", "mon:stdio", "-serial", "null",
+        command += ["-nographic", "-serial", "mon:stdio", "-serial", "none",
                     "-serial", "chardev:bp", *extra]
         subprocess.Popen(backplate, stdin=subprocess.DEVNULL)
         subprocess.Popen(radio, stdin=subprocess.DEVNULL)
@@ -125,7 +126,7 @@ def launch(args):
                     "-qmp", f"tcp:{bind}:{qmp},server=on,wait=off",
                     "-chardev", f"socket,id=con,host={bind},port={console},"
                     "server=on,wait=on,nodelay=on", "-serial", "chardev:con",
-                    "-serial", "null", "-serial", "chardev:bp",
+                    "-serial", "none", "-serial", "chardev:bp",
                     "-chardev", f"socket,id=boardui,path={directory}/board.sock,server=on,wait=off",
                     "-global", "driver=flintstone.board,property=chardev,value=boardui",
                     *extra]

@@ -1,7 +1,7 @@
-From 773a2b02cb85a288c9f5fb3ba6f1c6bd106f15d4 Mon Sep 17 00:00:00 2001
+From 59bf63e5671e20f3bf3531c4a0e543e5f3769d7c Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 02/21] net/slirp: answer on host forwards under restrict=on
+Subject: [PATCH 02/23] net/slirp: answer on host forwards under restrict=on
 
 libslirp's restricted mode drops every UDP packet the guest sends but
 DHCP, DNS and TFTP, so a guest never answers on a UDP host forward

@@ -1,0 +1,419 @@
+From 7d56d3b483fc2dac39942d4d68db338caea90e9c Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 05/13] hw/nvram: nRF52 flash, FICR, UICR and NVMC
+
+The flash is backed by a drive, so that what the guest programs outlives
+a reset and the QEMU process.
+---
+ MAINTAINERS                  |   2 +
+ hw/nvram/meson.build         |   1 +
+ hw/nvram/nrf52_nvm.c         | 325 +++++++++++++++++++++++++++++++++++
+ include/hw/nvram/nrf52_nvm.h |  34 ++++
+ 4 files changed, 362 insertions(+)
+ create mode 100644 hw/nvram/nrf52_nvm.c
+ create mode 100644 include/hw/nvram/nrf52_nvm.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 6093b3d..01adb5b 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1295,10 +1295,12 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
++F: hw/nvram/nrf52_nvm.c
+ F: hw/timer/nrf52_timer.c
+ F: hw/watchdog/nrf52_wdt.c
+ F: include/hw/misc/nrf52_clock.h
+ F: include/hw/misc/nrf52_periph.h
++F: include/hw/nvram/nrf52_nvm.h
+ 
+ ARM PL011 Rust device
+ M: Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
+diff --git a/hw/nvram/meson.build b/hw/nvram/meson.build
+index 2634335..ab40785 100644
+--- a/hw/nvram/meson.build
++++ b/hw/nvram/meson.build
+@@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_AT24C', if_true: files('eeprom_at24c.c'))
+ system_ss.add(when: 'CONFIG_MAC_NVRAM', if_true: files('mac_nvram.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_otp.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_nvm.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_nvm.c'))
+ system_ss.add(when: 'CONFIG_XLNX_EFUSE_CRC', if_true: files('xlnx-efuse-crc.c'))
+ system_ss.add(when: 'CONFIG_XLNX_EFUSE', if_true: files('xlnx-efuse.c'))
+ system_ss.add(when: 'CONFIG_XLNX_EFUSE_VERSAL', if_true: files(
+diff --git a/hw/nvram/nrf52_nvm.c b/hw/nvram/nrf52_nvm.c
+new file mode 100644
+index 0000000..e8edb50
+--- /dev/null
++++ b/hw/nvram/nrf52_nvm.c
+@@ -0,0 +1,325 @@
++/*
++ * nRF52 flash, factory (FICR) and user (UICR) information registers, NVMC
++ *
++ * Erasing and programming complete at once.
++ *
++ * Reference: nRF52832 Product Specification, "NVMC - Non-volatile memory
++ * controller", "FICR - Factory information configuration registers" and
++ * "UICR - User information configuration registers"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "hw/block/block.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/nvram/nrf52_nvm.h"
++#include "system/block-backend.h"
++
++#define NVMC_READY      0x400
++#define NVMC_CONFIG     0x504
++#define NVMC_ERASEPAGE  0x508
++#define NVMC_ERASEALL   0x50c
++#define NVMC_ERASEPCR0  0x510
++#define NVMC_ERASEUICR  0x514
++#define NVMC_ICACHECNF  0x540
++#define NVMC_SIZE       0x1000
++
++#define CONFIG_WEN      1
++#define CONFIG_EEN      2
++
++#define FICR_SIZE       0x1000
++#define UICR_SIZE       0x1000
++
++struct NRF52NVMState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion nvmc;
++    MemoryRegion ficr;
++    MemoryRegion uicr;
++    MemoryRegion flash;
++    BlockBackend *blk;
++    bool writable;
++    uint8_t *storage;
++    uint32_t config;
++    uint32_t icachecnf;
++    uint32_t uicr_regs[UICR_SIZE / 4];
++};
++
++/* The registers that are not erased: an nRF52832-QFAA revision 2 */
++static const struct {
++    uint16_t offset;
++    uint32_t value;
++} ficr_regs[] = {
++    { 0x010, NRF52_FLASH_PAGE },
++    { 0x014, NRF52_FLASH_SIZE / NRF52_FLASH_PAGE },
++    { 0x060, 0x51e4a01f }, { 0x064, 0x9c0d37b2 },           /* DEVICEID */
++    { 0x080, 0x2f1b6ad4 }, { 0x084, 0x83c95e07 },           /* ER */
++    { 0x088, 0xd4720bc6 }, { 0x08c, 0x196fe835 },
++    { 0x090, 0x7ae3015d }, { 0x094, 0xb8264cf1 },           /* IR */
++    { 0x098, 0x0d95f27c }, { 0x09c, 0x64ab3e98 },
++    { 0x0a0, 1 },                                           /* random */
++    { 0x0a4, 0x5b7e9a13 }, { 0x0a8, 0x0000c4d8 },           /* DEVICEADDR */
++    { 0x100, 0x00052832 }, { 0x104, 0x41414530 },           /* AAE0 */
++    { 0x108, 0x00002000 }, { 0x10c, 64 }, { 0x110, 512 },
++    /* TEMP slopes, offsets and segment limits */
++    { 0x404, 0x320 }, { 0x408, 0x343 }, { 0x40c, 0x35d },
++    { 0x410, 0x400 }, { 0x414, 0x47f }, { 0x418, 0x37b },
++    { 0x41c, 0x3fcc }, { 0x420, 0x3f98 }, { 0x424, 0x3f98 },
++    { 0x428, 0x012 }, { 0x42c, 0x04d }, { 0x430, 0x3e10 },
++    { 0x434, 0x0e2 }, { 0x438, 0x000 }, { 0x43c, 0x014 },
++    { 0x440, 0x019 }, { 0x444, 0x050 },
++};
++
++void nrf52_nvm_set_uicr(NRF52NVMState *s, hwaddr offset, uint32_t value)
++{
++    s->uicr_regs[offset / 4] = value;
++}
++
++/* Write the sectors around a changed range back to the drive */
++static void flash_update(NRF52NVMState *s, hwaddr offset, unsigned int size)
++{
++    int64_t start = QEMU_ALIGN_DOWN(offset, BDRV_SECTOR_SIZE);
++    int64_t end = QEMU_ALIGN_UP(offset + size, BDRV_SECTOR_SIZE);
++    int ret;
++
++    memory_region_flush_rom_device(&s->flash, offset, size);
++    if (s->writable) {
++        ret = blk_pwrite(s->blk, start, end - start, s->storage + start, 0);
++        if (ret < 0) {
++            error_report("nrf52-nvm: cannot update flash: %s",
++                         strerror(-ret));
++        }
++    }
++}
++
++static void flash_erase(NRF52NVMState *s, hwaddr offset, unsigned int size)
++{
++    memset(s->storage + offset, 0xff, size);
++    flash_update(s, offset, size);
++}
++
++static uint64_t flash_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    /* The region stays in ROM mode: reads never come here */
++    g_assert_not_reached();
++}
++
++static void flash_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned int size)
++{
++    NRF52NVMState *s = opaque;
++
++    if (s->config != CONFIG_WEN) {
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-nvm: write to 0x%05"
++                      HWADDR_PRIx " with writes disabled\n", offset);
++        return;
++    }
++    /* Programming only clears bits */
++    stl_le_p(s->storage + offset, ldl_le_p(s->storage + offset) & value);
++    flash_update(s, offset, size);
++}
++
++static const MemoryRegionOps flash_ops = {
++    .read = flash_read,
++    .write = flash_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t ficr_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    for (unsigned int i = 0; i < ARRAY_SIZE(ficr_regs); i++) {
++        if (ficr_regs[i].offset == offset) {
++            return ficr_regs[i].value;
++        }
++    }
++    return UINT32_MAX;
++}
++
++static void ficr_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned int size)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "nrf52-nvm: write to FICR 0x%03"
++                  HWADDR_PRIx "\n", offset);
++}
++
++static const MemoryRegionOps ficr_ops = {
++    .read = ficr_read,
++    .write = ficr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t uicr_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    NRF52NVMState *s = opaque;
++
++    return s->uicr_regs[offset / 4];
++}
++
++static void uicr_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned int size)
++{
++    NRF52NVMState *s = opaque;
++
++    if (s->config == CONFIG_WEN) {
++        s->uicr_regs[offset / 4] &= value;
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-nvm: write to UICR 0x%03"
++                      HWADDR_PRIx " with writes disabled\n", offset);
++    }
++}
++
++static const MemoryRegionOps uicr_ops = {
++    .read = uicr_read,
++    .write = uicr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static uint64_t nvmc_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    NRF52NVMState *s = opaque;
++
++    switch (offset) {
++    case NVMC_READY:
++        return 1;
++    case NVMC_CONFIG:
++        return s->config;
++    case NVMC_ICACHECNF:
++        return s->icachecnf;
++    default:
++        return 0;
++    }
++}
++
++static void nvmc_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned int size)
++{
++    NRF52NVMState *s = opaque;
++
++    switch (offset) {
++    case NVMC_CONFIG:
++        s->config = value & 3;
++        return;
++    case NVMC_ICACHECNF:
++        s->icachecnf = value;
++        return;
++    case NVMC_ERASEPAGE:
++    case NVMC_ERASEPCR0:
++    case NVMC_ERASEALL:
++    case NVMC_ERASEUICR:
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-nvm: write to NVMC 0x%03"
++                      HWADDR_PRIx "\n", offset);
++        return;
++    }
++
++    if (s->config != CONFIG_EEN) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "nrf52-nvm: erase with erasing disabled\n");
++        return;
++    }
++    if (offset == NVMC_ERASEPAGE || offset == NVMC_ERASEPCR0) {
++        value = QEMU_ALIGN_DOWN(value, NRF52_FLASH_PAGE);
++        if (value < NRF52_FLASH_SIZE) {
++            flash_erase(s, value, NRF52_FLASH_PAGE);
++        }
++        return;
++    }
++    if (value & 1) {
++        memset(s->uicr_regs, 0xff, sizeof(s->uicr_regs));
++        if (offset == NVMC_ERASEALL) {
++            flash_erase(s, 0, NRF52_FLASH_SIZE);
++        }
++    }
++}
++
++static const MemoryRegionOps nvmc_ops = {
++    .read = nvmc_read,
++    .write = nvmc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void nrf52_nvm_reset(DeviceState *dev)
++{
++    NRF52NVMState *s = NRF52_NVM(dev);
++
++    s->config = 0;
++    s->icachecnf = 0;
++}
++
++static void nrf52_nvm_realize(DeviceState *dev, Error **errp)
++{
++    NRF52NVMState *s = NRF52_NVM(dev);
++
++    if (!memory_region_init_rom_device(&s->flash, OBJECT(dev), &flash_ops, s,
++                                       "nrf52.flash", NRF52_FLASH_SIZE,
++                                       errp)) {
++        return;
++    }
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->flash);
++    s->storage = memory_region_get_ram_ptr(&s->flash);
++    memset(s->storage, 0xff, NRF52_FLASH_SIZE);
++
++    if (s->blk) {
++        s->writable = blk_supports_write_perm(s->blk);
++        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ |
++                         (s->writable ? BLK_PERM_WRITE : 0), BLK_PERM_ALL,
++                         errp) < 0) {
++            return;
++        }
++        blk_check_size_and_read_all(s->blk, dev, s->storage, NRF52_FLASH_SIZE,
++                                    errp);
++    }
++}
++
++static void nrf52_nvm_init(Object *obj)
++{
++    NRF52NVMState *s = NRF52_NVM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->nvmc, obj, &nvmc_ops, s, "nrf52.nvmc",
++                          NVMC_SIZE);
++    sysbus_init_mmio(sbd, &s->nvmc);
++    memory_region_init_io(&s->ficr, obj, &ficr_ops, s, "nrf52.ficr",
++                          FICR_SIZE);
++    sysbus_init_mmio(sbd, &s->ficr);
++    memory_region_init_io(&s->uicr, obj, &uicr_ops, s, "nrf52.uicr",
++                          UICR_SIZE);
++    sysbus_init_mmio(sbd, &s->uicr);
++    memset(s->uicr_regs, 0xff, sizeof(s->uicr_regs));
++}
++
++static const Property nrf52_nvm_properties[] = {
++    DEFINE_PROP_DRIVE("drive", NRF52NVMState, blk),
++};
++
++static void nrf52_nvm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "nRF52 non-volatile memory";
++    dc->realize = nrf52_nvm_realize;
++    device_class_set_props(dc, nrf52_nvm_properties);
++    device_class_set_legacy_reset(dc, nrf52_nvm_reset);
++}
++
++static const TypeInfo nrf52_nvm_types[] = {
++    {
++        .name = TYPE_NRF52_NVM,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(NRF52NVMState),
++        .instance_init = nrf52_nvm_init,
++        .class_init = nrf52_nvm_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_nvm_types)
+diff --git a/include/hw/nvram/nrf52_nvm.h b/include/hw/nvram/nrf52_nvm.h
+new file mode 100644
+index 0000000..e6470bc
+--- /dev/null
++++ b/include/hw/nvram/nrf52_nvm.h
+@@ -0,0 +1,34 @@
++/*
++ * nRF52 flash, factory (FICR) and user (UICR) information registers, NVMC
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_NVRAM_NRF52_NVM_H
++#define HW_NVRAM_NRF52_NVM_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define NRF52_FLASH_SIZE    (512 * 1024)
++#define NRF52_FLASH_PAGE    4096
++
++/* UICR register offsets */
++#define NRF52_UICR_NRFFW0       0x014 /* bootloader address */
++#define NRF52_UICR_NRFFW1       0x018 /* MBR parameter page address */
++#define NRF52_UICR_PSELRESET0   0x200
++#define NRF52_UICR_PSELRESET1   0x204
++#define NRF52_UICR_APPROTECT    0x208
++#define NRF52_UICR_NFCPINS      0x20c
++
++/*
++ * MMIO regions: 0 NVMC, 1 FICR, 2 UICR, 3 flash. Flash comes from and is
++ * written back to the "drive" property.
++ */
++#define TYPE_NRF52_NVM "nrf52-nvm"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52NVMState, NRF52_NVM)
++
++/* Program a UICR word, as a debugger would before the first boot */
++void nrf52_nvm_set_uicr(NRF52NVMState *s, hwaddr offset, uint32_t value);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

@@ -35,7 +35,13 @@ image as provided, root1 after a system update) with init=/bin/sh, and the shell
   unit's own (hvac_pins, hvac_wires in settings.config, as nlclient
   stores them): nlclient opens on "The wiring to your equipment has
   changed" whenever the backplate's pins differ from the saved ones, and
-  the image's saved wiring differs from the stub's defaults.
+  the image's saved wiring differs from the stub's defaults;
+- with --sensor DUMP, pairs that Nest Temperature Sensor as the app would:
+  its key and room in settings.config and its ID in the unit's list, since
+  nlclient only listens for sensors it has keys for. A diamond3 listens
+  once it belongs to an account: one without a structure ID gets a
+  placeholder, on the older of Nest's two services (isonphoenix 0), as the
+  newer one also needs Thread credentials.
 
 Anything already in place is left alone. run.sh runs this before every
 boot, on the NAND that boot uses; nothing is kept on the host, so every
@@ -70,7 +76,7 @@ environment and the factory provision volume are not touched; the root is
 never mounted read-write.
 
 Usage: provision.py [--ssid QEMU | --factory] [--onyx | --j49 NAND]
-                    [--transcript FILE] -- QEMU-COMMAND...
+                    [--sensor DUMP] [--transcript FILE] -- QEMU-COMMAND...
        (the command must boot the machine with -nographic and the NAND
        writable: its serial console is driven over stdin/stdout)
 """
@@ -480,6 +486,37 @@ def wiring(con):
     return f"wiring: saved as the backplate's ({backplate.DEFAULT_WIRES})"
 
 
+def read_sensor(path):
+    """The ID and base64 key of the sensor in a KR1 flash dump."""
+    with open(path, "rb") as f:
+        dump = f.read()
+    # A setting is its name, the length of its value and the value.
+    uid = re.search(rb"UID\0\x08\0\0\0(.{8})", dump, re.S)
+    key = re.search(rb"KEY\0\x16\0\0\0([A-Za-z0-9+/]{22})", dump)
+    if not uid or not key:
+        raise RuntimeError(f"{path} has no sensor ID and key")
+    return uid.group(1).hex().upper(), key.group(1).decode() + "=="
+
+
+def pair_sensor(con, path, onyx):
+    uid, key = read_sensor(path)
+    con.send(f"grep associated_rcs_sensors {SETTINGS}; echo @@END@$?\n")
+    listed = con.expect(rb"(?s)^(.*?)@@END@\d", 10)
+    listed = re.search(rb'value="([\w.,]*)"', listed.group(1) if listed else b"")
+    sensors = listed.group(1).decode() if listed else ""
+    name = f"kryptonite.{uid}"
+    values = {f"{name}.key": key}
+    if name not in sensors:
+        values[f"{name}.whereid"] = "00000000-0000-0000-0000-00010000000c"
+        values["associated_rcs_sensors"] = f"{sensors}{name},"
+    if not onyx and con.run(f"grep -q '\"structure_id\"' {SETTINGS}") != 0:
+        values["structure_id"] = "00000000-0000-0000-0000-000000000001"
+        values["isonphoenix"] = "0"
+    if not set_settings(con, values):
+        return f"temperature sensor: {uid} already paired"
+    return f"temperature sensor: {uid} paired"
+
+
 def set_settings(con, values):
     """Put these keys in settings.config; False if they already were."""
     lines = [f'  <s key="{k}" value="{v}"/>' for k, v in values.items()]
@@ -559,6 +596,9 @@ def main():
                          "hostname or nestlocal step")
     ap.add_argument("--j49", metavar="NAND",
                     help="the j49 whose NAND image this is")
+    ap.add_argument("--sensor", metavar="DUMP",
+                    help="pair the Nest Temperature Sensor in this flash "
+                         "dump (diamond3 and onyx)")
     ap.add_argument("--transcript", help="save the console session here")
     ap.add_argument("cmd", nargs=argparse.REMAINDER,
                     help="-- then the QEMU command line")
@@ -596,6 +636,8 @@ def main():
             done.append(wifi(con, mac, args.ssid))
             done.append(onboarding(con))
             done.append(wiring(con))
+            if args.sensor:
+                done.append(pair_sensor(con, args.sensor, args.onyx))
             if not args.onyx:
                 done.append(nestlocal(con))
             done.append(resolv(con))

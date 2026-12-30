@@ -1,0 +1,780 @@
+From 4e016dd85b201c31f6de38c13c123cbdc32eac80 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:59:55 -0500
+Subject: [PATCH 7/9] chardev: BCM43341 Bluetooth HCI controller
+
+The Bluetooth half of the Onyx's combo chip on a UART (H4): Broadcom's
+patch RAM download, the commands Linux and BlueZ bring a controller up
+with, and an LE scanner on a netdev with the vendor's service data filter
+and long scan intervals.
+---
+ chardev/char-bcm43341.c         | 726 ++++++++++++++++++++++++++++++++
+ chardev/meson.build             |   1 +
+ include/chardev/char-bcm43341.h |  10 +
+ 3 files changed, 737 insertions(+)
+ create mode 100644 chardev/char-bcm43341.c
+ create mode 100644 include/chardev/char-bcm43341.h
+
+diff --git a/chardev/char-bcm43341.c b/chardev/char-bcm43341.c
+new file mode 100644
+index 0000000..8d0d138
+--- /dev/null
++++ b/chardev/char-bcm43341.c
+@@ -0,0 +1,726 @@
++/*
++ * The Bluetooth half of the BCM43341: an HCI controller on a UART (H4)
++ *
++ * Broadcom's patch RAM download, the commands a Linux host initializes a
++ * dual-mode controller with, and an LE scanner on the netdev "netdev" with
++ * the service data part of the advertising packet content filter (APCF).
++ * Nothing answers a page, an inquiry or an LE connection request, and
++ * advertising is accepted but not sent.
++ *
++ * References: Bluetooth Core Specification 4.0, volume 2 part E and volume 4
++ * part A; Linux drivers/bluetooth/btbcm.c for the vendor commands; Android's
++ * "Bluetooth HCI requirements" for APCF and the extended scan parameters.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "qemu/guest-random.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "chardev/char.h"
++#include "chardev/char-bcm43341.h"
++#include "hw/net/ble_air.h"
++#include "system/reset.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(BCM43341BtState, BCM43341_BT)
++
++/* H4 packet types */
++#define H4_COMMAND          1
++#define H4_ACL              2
++#define H4_SCO              3
++#define H4_EVENT            4
++
++#define EVENT_COMPLETE      0x0e
++#define EVENT_STATUS        0x0f
++#define EVENT_LE            0x3e
++#define LE_CONNECTED        0x01
++#define LE_REPORT           0x02
++
++#define STATUS_UNKNOWN      0x01
++#define STATUS_NO_CONNECTION 0x02
++#define STATUS_NO_MEMORY    0x07
++#define STATUS_DISALLOWED   0x0c
++#define STATUS_INVALID      0x12
++
++#define RESET               0x0c03
++#define READ_LOCAL_NAME     0x0c14
++#define READ_VERSION        0x1001
++#define READ_COMMANDS       0x1002
++#define READ_FEATURES       0x1003
++#define READ_EXT_FEATURES   0x1004
++#define READ_BUFFER_SIZE    0x1005
++#define READ_BD_ADDR        0x1009
++#define LE_READ_BUFFER_SIZE 0x2002
++#define LE_SET_SCAN_PARAM   0x200b
++#define LE_SET_SCAN_ENABLE  0x200c
++#define LE_CONNECT          0x200d
++#define LE_CONNECT_CANCEL   0x200e
++#define LE_READ_ACCEPT_SIZE 0x200f
++#define LE_CLEAR_ACCEPT     0x2010
++#define LE_ADD_ACCEPT       0x2011
++#define LE_REMOVE_ACCEPT    0x2012
++#define LE_RAND             0x2018
++#define LE_READ_STATES      0x201c
++#define VS_SET_BD_ADDR      0xfc01
++#define VS_SET_BAUD         0xfc18
++#define VS_SLEEP_MODE       0xfc27
++#define VS_DOWNLOAD         0xfc2e
++#define VS_SET_CLOCK        0xfc45
++#define VS_WRITE_RAM        0xfc4c
++#define VS_LAUNCH_RAM       0xfc4e
++#define VS_APCF             0xfd57
++#define VS_SET_SCAN_PARAM   0xfd5a
++
++/* APCF subcommands and actions */
++#define APCF_ENABLE         0
++#define APCF_PARAMETERS     1
++#define APCF_SERVICE_DATA   7
++#define APCF_ADD            0
++#define APCF_DELETE         1
++#define APCF_CLEAR          2
++/* The filter feature that checks service data */
++#define APCF_CHECK_SERVICE_DATA BIT(6)
++
++#define ANY                 0xff
++#define PATCH_BUILD         150
++
++/* Time units of the LE scan parameters */
++#define SCAN_UNIT_NS        INT64_C(625000)
++
++#define ACCEPT_LIST_SIZE    16
++#define ACCEPT_ENTRY        (1 + BLE_ADDR_LEN)
++#define SEEN_SIZE           32
++#define FILTERS             16
++#define FILTER_PATTERNS     8
++#define PATTERN_MAX         29
++
++/* An APCF filter: any of its patterns has to match, if it checks them */
++typedef struct BtFilter {
++    bool used;
++    uint16_t features;
++    int8_t rssi;
++    unsigned int patterns;
++    struct {
++        uint8_t len;
++        uint8_t data[PATTERN_MAX];
++        uint8_t mask[PATTERN_MAX];
++    } pattern[FILTER_PATTERNS];
++} BtFilter;
++
++struct BCM43341BtState {
++    Chardev parent_obj;
++
++    char *netdev;
++    BleAir *air;
++    QEMUTimer *tx_timer;
++    bool powered;
++    bool patched;
++    uint8_t bd_addr[BLE_ADDR_LEN];
++
++    uint8_t rx[4 + 65536];
++    unsigned int rx_len;
++    uint8_t tx[8192];
++    unsigned int tx_len;
++
++    bool scanning;
++    bool connecting;
++    bool filter_duplicates;
++    bool accept_only;
++    int64_t scan_start;
++    int64_t scan_interval;
++    int64_t scan_window;
++    /* Address type and address of each entry */
++    uint8_t accept[ACCEPT_LIST_SIZE][ACCEPT_ENTRY];
++    unsigned int accept_len;
++    /* Event type, address type and address of the devices already reported */
++    uint8_t seen[SEEN_SIZE][1 + ACCEPT_ENTRY];
++    unsigned int seen_len;
++    bool filtering;
++    BtFilter filters[FILTERS];
++};
++
++/*
++ * Commands with their number of parameter bytes, number of zero bytes that
++ * follow the status in the reply unless bt_command() fills them in, and
++ * position in the bitmap of supported commands (octet and bit; vendor
++ * commands have none).
++ */
++static const struct {
++    uint16_t opcode;
++    uint8_t params;
++    uint8_t result;
++    uint8_t octet;
++    uint8_t bit;
++} bt_commands[] = {
++    { 0x080f, 2, 0, 5, 4 },     /* Write Default Link Policy Settings */
++    { 0x0c01, 8, 0, 5, 6 },     /* Set Event Mask */
++    { RESET, 0, 0, 5, 7 },
++    { 0x0c05, ANY, 0, 6, 0 },   /* Set Event Filter */
++    { 0x0c12, 7, 2, 6, 7 },     /* Delete Stored Link Key */
++    { 0x0c13, 248, 0, 7, 0 },   /* Write Local Name */
++    { READ_LOCAL_NAME, 0, 248, 7, 1 },
++    { 0x0c16, 2, 0, 7, 3 },     /* Write Connection Accept Timeout */
++    { 0x0c18, 2, 0, 7, 5 },     /* Write Page Timeout */
++    { 0x0c1a, 1, 0, 7, 7 },     /* Write Scan Enable */
++    { 0x0c1b, 0, 4, 8, 0 },     /* Read Page Scan Activity */
++    { 0x0c1c, 4, 0, 8, 1 },     /* Write Page Scan Activity */
++    { 0x0c20, 1, 0, 8, 5 },     /* Write Authentication Enable */
++    { 0x0c23, 0, 3, 9, 0 },     /* Read Class of Device */
++    { 0x0c24, 3, 0, 9, 1 },     /* Write Class of Device */
++    { 0x0c25, 0, 2, 9, 2 },     /* Read Voice Setting */
++    { 0x0c38, 0, 1, 11, 2 },    /* Read Number of Supported IAC */
++    { 0x0c39, 0, 4, 11, 3 },    /* Read Current IAC LAP */
++    { 0x0c3a, ANY, 0, 11, 4 },  /* Write Current IAC LAP */
++    { 0x0c45, 1, 0, 12, 7 },    /* Write Inquiry Mode */
++    { 0x0c46, 0, 1, 13, 0 },    /* Read Page Scan Type */
++    { 0x0c47, 1, 0, 13, 1 },    /* Write Page Scan Type */
++    { 0x0c52, 241, 0, 17, 1 },  /* Write Extended Inquiry Response */
++    { 0x0c56, 1, 0, 17, 6 },    /* Write Simple Pairing Mode */
++    { 0x0c58, 0, 1, 18, 0 },    /* Read Inquiry Response TX Power Level */
++    { 0x0c6d, 2, 0, 24, 6 },    /* Write LE Host Support */
++    { READ_VERSION, 0, 8, 14, 3 },
++    { READ_COMMANDS, 0, 64, 14, 4 },
++    { READ_FEATURES, 0, 8, 14, 5 },
++    { READ_EXT_FEATURES, 1, 10, 14, 6 },
++    { READ_BUFFER_SIZE, 0, 7, 14, 7 },
++    { READ_BD_ADDR, 0, 6, 15, 1 },
++    { 0x2001, 8, 0, 25, 0 },    /* LE Set Event Mask */
++    { LE_READ_BUFFER_SIZE, 0, 3, 25, 1 },
++    { 0x2003, 0, 8, 25, 2 },    /* LE Read Local Supported Features */
++    { 0x2005, 6, 0, 25, 4 },    /* LE Set Random Address */
++    { 0x2006, 15, 0, 25, 5 },   /* LE Set Advertising Parameters */
++    { 0x2007, 0, 1, 25, 6 },    /* LE Read Advertising TX Power */
++    { 0x2008, 32, 0, 25, 7 },   /* LE Set Advertising Data */
++    { 0x2009, 32, 0, 26, 0 },   /* LE Set Scan Response Data */
++    { 0x200a, 1, 0, 26, 1 },    /* LE Set Advertise Enable */
++    { LE_SET_SCAN_PARAM, 7, 0, 26, 2 },
++    { LE_SET_SCAN_ENABLE, 2, 0, 26, 3 },
++    { LE_CONNECT, 25, 0, 26, 4 },
++    { LE_CONNECT_CANCEL, 0, 0, 26, 5 },
++    { LE_READ_ACCEPT_SIZE, 0, 1, 26, 6 },
++    { LE_CLEAR_ACCEPT, 0, 0, 26, 7 },
++    { LE_ADD_ACCEPT, ACCEPT_ENTRY, 0, 27, 0 },
++    { LE_REMOVE_ACCEPT, ACCEPT_ENTRY, 0, 27, 1 },
++    { LE_RAND, 0, 8, 27, 7 },
++    { LE_READ_STATES, 0, 8, 28, 3 },
++    { VS_SET_BD_ADDR, BLE_ADDR_LEN },
++    { VS_SET_BAUD, 6 },
++    { VS_SLEEP_MODE, 12 },
++    { VS_DOWNLOAD, 0 },
++    { VS_SET_CLOCK, 1 },
++    { VS_WRITE_RAM, ANY },
++    { VS_LAUNCH_RAM, 4 },
++    { VS_APCF, ANY, 3 },
++    { VS_SET_SCAN_PARAM, 11 },
++};
++
++static void bt_flush(void *opaque)
++{
++    BCM43341BtState *s = opaque;
++    int n = MIN(s->tx_len, qemu_chr_be_can_write(CHARDEV(s)));
++
++    if (n > 0) {
++        g_autofree uint8_t *data = g_memdup2(s->tx, n);
++
++        /* The host can send its next command from within the write */
++        s->tx_len -= n;
++        memmove(s->tx, s->tx + n, s->tx_len);
++        qemu_chr_be_write(CHARDEV(s), data, n);
++    }
++}
++
++static void bt_event(BCM43341BtState *s, uint8_t event, const uint8_t *data,
++                     uint8_t len)
++{
++    const uint8_t header[] = { H4_EVENT, event, len };
++
++    if (sizeof(header) + len > sizeof(s->tx) - s->tx_len) {
++        return;
++    }
++    memcpy(s->tx + s->tx_len, header, sizeof(header));
++    memcpy(s->tx + s->tx_len + sizeof(header), data, len);
++    s->tx_len += sizeof(header) + len;
++    timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++}
++
++static void bt_reset(BCM43341BtState *s)
++{
++    s->scanning = false;
++    s->connecting = false;
++    s->accept_only = false;
++    s->accept_len = 0;
++    s->filtering = false;
++    memset(s->filters, 0, sizeof(s->filters));
++    s->scan_interval = s->scan_window = 16 * SCAN_UNIT_NS;
++}
++
++/* The LE Connection Complete event of a cancelled connection */
++static void bt_connect_cancelled(BCM43341BtState *s)
++{
++    uint8_t event[19] = { LE_CONNECTED, STATUS_NO_CONNECTION };
++
++    s->connecting = false;
++    bt_event(s, EVENT_LE, event, sizeof(event));
++}
++
++static int bt_accept_index(BCM43341BtState *s, const uint8_t *entry)
++{
++    for (unsigned int i = 0; i < s->accept_len; i++) {
++        if (!memcmp(s->accept[i], entry, ACCEPT_ENTRY)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* The reply repeats the subcommand and action, then the space left */
++static uint8_t bt_apcf(BCM43341BtState *s, const uint8_t *p, uint8_t len,
++                       uint8_t *reply)
++{
++    uint8_t action = len > 1 ? p[1] : 0;
++    unsigned int size = len > 3 ? (len - 3) / 2 : 0;
++    BtFilter *f;
++
++    reply[0] = len ? p[0] : 0;
++    reply[1] = action;
++    if (len == 2 && p[0] == APCF_ENABLE) {
++        s->filtering = p[1];
++        return 0;
++    }
++    if (len < 3 || p[2] >= FILTERS || action > APCF_CLEAR) {
++        return STATUS_INVALID;
++    }
++    f = &s->filters[p[2]];
++    switch (p[0]) {
++    case APCF_PARAMETERS:
++        if (action == APCF_CLEAR) {
++            memset(s->filters, 0, sizeof(s->filters));
++        } else if (action == APCF_DELETE) {
++            memset(f, 0, sizeof(*f));
++        } else if (len < 10) {
++            return STATUS_INVALID;
++        } else {
++            f->used = true;
++            f->features = lduw_le_p(p + 3);
++            f->rssi = p[8];
++            if (f->features & ~APCF_CHECK_SERVICE_DATA) {
++                qemu_log_mask(LOG_UNIMP, "bcm43341-bt: APCF features 0x%04x\n",
++                              f->features);
++            }
++        }
++        reply[2] = FILTERS;
++        for (int i = 0; i < FILTERS; i++) {
++            reply[2] -= s->filters[i].used;
++        }
++        return 0;
++    case APCF_SERVICE_DATA:
++        if (action == APCF_CLEAR) {
++            f->patterns = 0;
++        } else if (action == APCF_DELETE) {
++            for (unsigned int i = 0; i < f->patterns; i++) {
++                if (f->pattern[i].len == size &&
++                    !memcmp(f->pattern[i].data, p + 3, size)) {
++                    f->pattern[i] = f->pattern[--f->patterns];
++                    break;
++                }
++            }
++        } else if (size > PATTERN_MAX) {
++            return STATUS_INVALID;
++        } else if (f->patterns == FILTER_PATTERNS) {
++            return STATUS_NO_MEMORY;
++        } else {
++            f->pattern[f->patterns].len = size;
++            memcpy(f->pattern[f->patterns].data, p + 3, size);
++            memcpy(f->pattern[f->patterns].mask, p + 3 + size, size);
++            f->patterns++;
++        }
++        reply[2] = FILTER_PATTERNS - f->patterns;
++        return 0;
++    default:
++        qemu_log_mask(LOG_UNIMP, "bcm43341-bt: APCF subcommand %u\n", p[0]);
++        return STATUS_INVALID;
++    }
++}
++
++/* Whether some service data, its UUID included, has the pattern */
++static bool bt_service_data_matches(const BtFilter *f, const uint8_t *data,
++                                    unsigned int len)
++{
++    for (unsigned int at = 0; at + 1 < len && data[at] &&
++         at + data[at] < len; at += data[at] + 1) {
++        const uint8_t *value = data + at + 2;
++
++        if (data[at + 1] != 0x16) {
++            continue;
++        }
++        for (unsigned int i = 0; i < f->patterns; i++) {
++            unsigned int n = 0;
++
++            while (n < f->pattern[i].len && n < data[at] - 1 &&
++                   !((value[n] ^ f->pattern[i].data[n]) &
++                     f->pattern[i].mask[n])) {
++                n++;
++            }
++            if (n == f->pattern[i].len) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static bool bt_filters_pass(BCM43341BtState *s, const uint8_t *report,
++                            int8_t rssi)
++{
++    for (int i = 0; s->filtering && i < FILTERS; i++) {
++        const BtFilter *f = &s->filters[i];
++
++        if (f->used && rssi >= f->rssi &&
++            (!(f->features & APCF_CHECK_SERVICE_DATA) ||
++             bt_service_data_matches(f, report + BLE_REPORT_HEADER,
++                                     report[BLE_REPORT_HEADER - 1]))) {
++            return true;
++        }
++    }
++    return !s->filtering;
++}
++
++/* @interval and @window are in units of 0.625 ms */
++static uint8_t bt_set_scan(BCM43341BtState *s, uint32_t interval,
++                           uint32_t window, uint8_t filter_policy)
++{
++    if (s->scanning) {
++        return STATUS_DISALLOWED;
++    }
++    if (window < 4 || window > interval) {
++        return STATUS_INVALID;
++    }
++    s->scan_interval = interval * SCAN_UNIT_NS;
++    s->scan_window = window * SCAN_UNIT_NS;
++    s->accept_only = filter_policy & 1;
++    return 0;
++}
++
++/* Returns the status; the reply is what follows it */
++static uint8_t bt_execute(BCM43341BtState *s, uint16_t opcode,
++                          const uint8_t *p, uint8_t len, uint8_t *reply)
++{
++    static const uint8_t features[8] = {
++        /* Dual mode, LE, simple pairing, extended features */
++        0xbf, 0xfe, 0xcf, 0xfe, 0xdb, 0xff, 0x7b, 0x87
++    };
++    int i;
++
++    switch (opcode) {
++    case RESET:
++        bt_reset(s);
++        break;
++    case READ_LOCAL_NAME:
++        /* hciattach looks for a patch file by this name */
++        strcpy((char *)reply, "BCM43341B0");
++        break;
++    case READ_VERSION:
++        reply[0] = 6; /* HCI 4.0 */
++        stw_le_p(reply + 1, s->patched ? PATCH_BUILD : 0);
++        reply[3] = 6; /* LMP 4.0 */
++        stw_le_p(reply + 4, 15); /* Broadcom */
++        stw_le_p(reply + 6, 0x410e); /* 2.1.14 */
++        break;
++    case READ_COMMANDS:
++        for (i = 0; i < ARRAY_SIZE(bt_commands); i++) {
++            if (bt_commands[i].octet) {
++                reply[bt_commands[i].octet] |= 1 << bt_commands[i].bit;
++            }
++        }
++        break;
++    case READ_FEATURES:
++        memcpy(reply, features, sizeof(features));
++        break;
++    case READ_EXT_FEATURES:
++        reply[0] = p[0];
++        reply[1] = 1; /* last page */
++        if (!p[0]) {
++            memcpy(reply + 2, features, sizeof(features));
++        }
++        break;
++    case READ_BUFFER_SIZE:
++        stw_le_p(reply, 1021);
++        reply[2] = 64;
++        stw_le_p(reply + 3, 8);
++        stw_le_p(reply + 5, 1);
++        break;
++    case READ_BD_ADDR:
++        memcpy(reply, s->bd_addr, BLE_ADDR_LEN);
++        break;
++    case LE_READ_BUFFER_SIZE:
++        stw_le_p(reply, 27);
++        reply[2] = 8;
++        break;
++    case LE_SET_SCAN_PARAM:
++        return bt_set_scan(s, lduw_le_p(p + 1), lduw_le_p(p + 3), p[6]);
++    case VS_SET_SCAN_PARAM:
++        return bt_set_scan(s, ldl_le_p(p + 1), ldl_le_p(p + 5), p[10]);
++    case LE_SET_SCAN_ENABLE:
++        if (p[0] && !s->scanning) {
++            s->scan_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        }
++        s->scanning = p[0];
++        s->filter_duplicates = p[1];
++        s->seen_len = 0;
++        break;
++    case LE_CONNECT_CANCEL:
++        if (!s->connecting) {
++            return STATUS_DISALLOWED;
++        }
++        break;
++    case LE_READ_ACCEPT_SIZE:
++        reply[0] = ACCEPT_LIST_SIZE;
++        break;
++    case LE_CLEAR_ACCEPT:
++        s->accept_len = 0;
++        break;
++    case LE_ADD_ACCEPT:
++        if (bt_accept_index(s, p) >= 0) {
++            break;
++        }
++        if (s->accept_len == ACCEPT_LIST_SIZE) {
++            return STATUS_NO_MEMORY;
++        }
++        memcpy(s->accept[s->accept_len++], p, ACCEPT_ENTRY);
++        break;
++    case LE_REMOVE_ACCEPT:
++        i = bt_accept_index(s, p);
++        if (i >= 0) {
++            memmove(s->accept[i], s->accept[--s->accept_len], ACCEPT_ENTRY);
++        }
++        break;
++    case LE_RAND:
++        qemu_guest_getrandom_nofail(reply, 8);
++        break;
++    case LE_READ_STATES:
++        /* Every combination of advertising, scanning and one connection */
++        stq_le_p(reply, 0x3ffffff);
++        break;
++    case VS_SET_BD_ADDR:
++        memcpy(s->bd_addr, p, BLE_ADDR_LEN);
++        break;
++    case VS_LAUNCH_RAM:
++        s->patched = true;
++        bt_reset(s);
++        break;
++    case VS_APCF:
++        return bt_apcf(s, p, len, reply);
++    }
++    return 0;
++}
++
++static void bt_command(BCM43341BtState *s, uint16_t opcode, const uint8_t *p,
++                       uint8_t len)
++{
++    /* Credits, opcode and status come first */
++    uint8_t event[255] = { 1, opcode, opcode >> 8, STATUS_UNKNOWN };
++    unsigned int event_len = 4;
++
++    if (opcode == LE_CONNECT) {
++        uint8_t status[] = { 0, 1, opcode & 0xff, opcode >> 8 };
++
++        if (s->connecting || len != 25) {
++            status[0] = len != 25 ? STATUS_INVALID : STATUS_DISALLOWED;
++        }
++        s->connecting |= !status[0];
++        bt_event(s, EVENT_STATUS, status, sizeof(status));
++        return;
++    }
++    for (int i = 0; i < ARRAY_SIZE(bt_commands); i++) {
++        if (bt_commands[i].opcode != opcode) {
++            continue;
++        }
++        if (bt_commands[i].params != ANY && bt_commands[i].params != len) {
++            event[3] = STATUS_INVALID;
++        } else {
++            event[3] = bt_execute(s, opcode, p, len, event + 4);
++            event_len += bt_commands[i].result;
++            if (opcode == VS_APCF && len && p[0] == APCF_ENABLE) {
++                event_len--; /* no space left to tell */
++            }
++        }
++        break;
++    }
++    if (event[3] == STATUS_UNKNOWN) {
++        qemu_log_mask(LOG_UNIMP, "bcm43341-bt: HCI command 0x%04x\n", opcode);
++    }
++    bt_event(s, EVENT_COMPLETE, event, event_len);
++    if (opcode == LE_CONNECT_CANCEL && !event[3]) {
++        bt_connect_cancelled(s);
++    }
++}
++
++/* The length of the packet at the head of rx, or 0 if it is not known yet */
++static unsigned int bt_packet_len(BCM43341BtState *s)
++{
++    if (s->rx[0] == H4_ACL) {
++        return s->rx_len < 5 ? 0 : 5 + lduw_le_p(s->rx + 3);
++    }
++    return s->rx_len < 4 ? 0 : 4 + s->rx[3];
++}
++
++static int bt_write(Chardev *chr, const uint8_t *buf, int len)
++{
++    BCM43341BtState *s = BCM43341_BT(chr);
++
++    for (int i = 0; s->powered && i < len; i++) {
++        if (!s->rx_len && (buf[i] < H4_COMMAND || buf[i] > H4_SCO)) {
++            continue;
++        }
++        s->rx[s->rx_len++] = buf[i];
++        if (s->rx_len == bt_packet_len(s)) {
++            s->rx_len = 0;
++            if (s->rx[0] == H4_COMMAND) {
++                bt_command(s, lduw_le_p(s->rx + 1), s->rx + 4, s->rx[3]);
++            }
++        }
++    }
++    return len;
++}
++
++/* Whether this is the first report of the device since the scan started */
++static bool bt_first_seen(BCM43341BtState *s, const uint8_t *report)
++{
++    for (unsigned int i = 0; i < s->seen_len; i++) {
++        if (!memcmp(s->seen[i], report, sizeof(s->seen[i]))) {
++            return false;
++        }
++    }
++    if (s->seen_len < SEEN_SIZE) {
++        memcpy(s->seen[s->seen_len++], report, sizeof(s->seen[0]));
++    }
++    return true;
++}
++
++static void bt_receive(void *opaque, unsigned int channel, int8_t rssi,
++                       const uint8_t *pdu, unsigned int len)
++{
++    BCM43341BtState *s = opaque;
++    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->scan_start;
++    /* Subevent, number of reports, the report and its RSSI */
++    uint8_t event[2 + BLE_REPORT_MAX + 1] = { LE_REPORT, 1 };
++    uint8_t *report = event + 2;
++    unsigned int size;
++
++    if (!s->powered || !s->scanning ||
++        channel != ble_scan_channel(elapsed, s->scan_interval,
++                                    s->scan_window)) {
++        return;
++    }
++    size = ble_adv_report(pdu, len, report);
++    if (!size || !bt_filters_pass(s, report, rssi) ||
++        (s->accept_only && bt_accept_index(s, report + 1) < 0) ||
++        (s->filter_duplicates && !bt_first_seen(s, report))) {
++        return;
++    }
++    report[size] = rssi;
++    bt_event(s, EVENT_LE, event, 2 + size + 1);
++}
++
++void bcm43341_bt_power(void *opaque, int line, int level)
++{
++    BCM43341BtState *s = BCM43341_BT(opaque);
++    /* The address of a chip without one in its OTP or patch */
++    static const uint8_t default_addr[BLE_ADDR_LEN] = {
++        0xac, 0x1f, 0x00, 0x1b, 0x34, 0x43
++    };
++
++    if (s->powered == !!level) {
++        return;
++    }
++    s->powered = level;
++    s->patched = false;
++    s->rx_len = s->tx_len = 0;
++    memcpy(s->bd_addr, default_addr, sizeof(default_addr));
++    bt_reset(s);
++}
++
++static void bt_system_reset(void *opaque)
++{
++    bcm43341_bt_power(opaque, 0, 0);
++}
++
++static void bt_accept_input(Chardev *chr)
++{
++    BCM43341BtState *s = BCM43341_BT(chr);
++
++    if (s->tx_len) {
++        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
++}
++
++static char *bt_get_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(BCM43341_BT(obj)->netdev);
++}
++
++static void bt_set_netdev(Object *obj, const char *value, Error **errp)
++{
++    BCM43341BtState *s = BCM43341_BT(obj);
++
++    if (s->air) {
++        error_setg(errp, "the radio is already on netdev '%s'", s->netdev);
++        return;
++    }
++    s->air = ble_air_join(value, "bcm43341-bt", bt_receive, s, errp);
++    if (s->air) {
++        s->netdev = g_strdup(value);
++    }
++}
++
++static void bt_init(Object *obj)
++{
++    BCM43341BtState *s = BCM43341_BT(obj);
++
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bt_flush, s);
++    bt_reset(s);
++    object_property_add_str(obj, "netdev", bt_get_netdev, bt_set_netdev);
++    qemu_register_reset(bt_system_reset, s);
++}
++
++static void bt_finalize(Object *obj)
++{
++    BCM43341BtState *s = BCM43341_BT(obj);
++
++    qemu_unregister_reset(bt_system_reset, s);
++    timer_free(s->tx_timer);
++    g_free(s->netdev);
++}
++
++static bool bt_open(Chardev *chr, ChardevBackend *backend, Error **errp)
++{
++    qemu_chr_be_event(chr, CHR_EVENT_OPENED);
++    return true;
++}
++
++static void bt_class_init(ObjectClass *oc, const void *data)
++{
++    ChardevClass *cc = CHARDEV_CLASS(oc);
++
++    cc->internal = true;
++    cc->chr_open = bt_open;
++    cc->chr_write = bt_write;
++    cc->chr_accept_input = bt_accept_input;
++}
++
++static const TypeInfo bt_types[] = {
++    {
++        .name = TYPE_BCM43341_BT,
++        .parent = TYPE_CHARDEV,
++        .instance_size = sizeof(BCM43341BtState),
++        .instance_init = bt_init,
++        .instance_finalize = bt_finalize,
++        .class_init = bt_class_init,
++    },
++};
++
++DEFINE_TYPES(bt_types)
+diff --git a/chardev/meson.build b/chardev/meson.build
+index c29a1dd..ff3f11e 100644
+--- a/chardev/meson.build
++++ b/chardev/meson.build
+@@ -34,6 +34,7 @@ system_ss.add(files(
+     'msmouse.c',
+     'wctablet.c',
+     'testdev.c',
++    'char-bcm43341.c',
+     'char-da14580.c'))
+ 
+ chardev_modules = {}
+diff --git a/include/chardev/char-bcm43341.h b/include/chardev/char-bcm43341.h
+new file mode 100644
+index 0000000..6452b44
+--- /dev/null
++++ b/include/chardev/char-bcm43341.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef CHAR_BCM43341_H
++#define CHAR_BCM43341_H
++
++#define TYPE_BCM43341_BT "chardev-bcm43341-bt"
++
++/* BT_REG_ON, active high */
++void bcm43341_bt_power(void *opaque, int line, int level);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

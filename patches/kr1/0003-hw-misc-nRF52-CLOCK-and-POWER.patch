@@ -1,0 +1,306 @@
+From adc87987a4a5e89c4a86c2d3021270a034598e49 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 03/13] hw/misc: nRF52 CLOCK and POWER
+
+Oscillator start-up and calibration, the reset reason, and the retained
+registers that firmware uses to pass a request to its bootloader.
+---
+ MAINTAINERS                   |   2 +
+ hw/misc/meson.build           |   5 +-
+ hw/misc/nrf52_clock.c         | 222 ++++++++++++++++++++++++++++++++++
+ include/hw/misc/nrf52_clock.h |  22 ++++
+ 4 files changed, 250 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/nrf52_clock.c
+ create mode 100644 include/hw/misc/nrf52_clock.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 3fc9bcf..57cb292 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1293,8 +1293,10 @@ F: docs/system/arm/nrf.rst
+ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
++F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
+ F: hw/timer/nrf52_timer.c
++F: include/hw/misc/nrf52_clock.h
+ F: include/hw/misc/nrf52_periph.h
+ 
+ ARM PL011 Rust device
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 5011535..226e649 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -152,7 +152,10 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+ 
+ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_rng.c'))
+-system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_periph.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files(
++  'nrf52_clock.c',
++  'nrf52_periph.c',
++))
+ 
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
+ 
+diff --git a/hw/misc/nrf52_clock.c b/hw/misc/nrf52_clock.c
+new file mode 100644
+index 0000000..be46ff0
+--- /dev/null
++++ b/hw/misc/nrf52_clock.c
+@@ -0,0 +1,222 @@
++/*
++ * nRF52 CLOCK and POWER
++ *
++ * The oscillators' start-up, the reset reason and the registers that keep
++ * their value over a reset. System OFF is not modelled.
++ *
++ * Reference: nRF52832 Product Specification, "CLOCK - Clock control" and
++ * "POWER - Power supply"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "hw/misc/nrf52_clock.h"
++#include "system/runstate.h"
++
++#define TASK_HFCLKSTART     0
++#define TASK_HFCLKSTOP      1
++#define TASK_LFCLKSTART     2
++#define TASK_LFCLKSTOP      3
++#define TASK_CAL            4
++#define TASK_CTSTART        5
++#define TASK_CTSTOP         6
++#define TASK_CONSTLAT       30
++#define TASK_LOWPWR         31
++
++#define EVENT_HFCLKSTARTED  0
++#define EVENT_LFCLKSTARTED  1
++#define EVENT_DONE          3
++#define EVENT_CTTO          4
++
++#define RESETREAS           0x400
++#define HFCLKRUN            0x408
++#define HFCLKSTAT           0x40c
++#define LFCLKRUN            0x414
++#define LFCLKSTAT           0x418
++#define LFCLKSRCCOPY        0x41c
++#define SYSTEMOFF           0x500
++#define LFCLKSRC            0x518
++#define GPREGRET            0x51c
++#define GPREGRET2           0x520
++#define CTIV                0x538
++
++#define CLKSTAT_SRC_XTAL    BIT(0)
++#define CLKSTAT_RUNNING     BIT(16)
++
++#define HFXO_START_NS       (360 * SCALE_US)
++#define LFRC_START_NS       (600 * SCALE_US)
++#define LFXO_START_NS       (250 * SCALE_MS)
++#define LFRC_CAL_NS         (16 * SCALE_MS)
++
++struct NRF52ClockState {
++    NRF52PeriphState parent_obj;
++
++    QEMUTimer hfclk;
++    QEMUTimer lfclk;
++    QEMUTimer cal;
++    QEMUTimer ct;
++    uint32_t reset_reason;
++};
++
++void nrf52_clock_reset_request(NRF52ClockState *s, uint32_t reason)
++{
++    s->reset_reason |= reason;
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static void hfclk_started(void *opaque)
++{
++    NRF52PeriphState *p = opaque;
++
++    p->regs[HFCLKSTAT / 4] = CLKSTAT_RUNNING | CLKSTAT_SRC_XTAL;
++    nrf52_event(p, EVENT_HFCLKSTARTED);
++}
++
++static void lfclk_started(void *opaque)
++{
++    NRF52PeriphState *p = opaque;
++
++    p->regs[LFCLKSTAT / 4] = CLKSTAT_RUNNING | p->regs[LFCLKSRCCOPY / 4];
++    nrf52_event(p, EVENT_LFCLKSTARTED);
++}
++
++static void cal_done(void *opaque)
++{
++    nrf52_event(opaque, EVENT_DONE);
++}
++
++static void ct_timeout(void *opaque)
++{
++    nrf52_event(opaque, EVENT_CTTO);
++}
++
++static void clock_task(NRF52PeriphState *p, unsigned int task)
++{
++    NRF52ClockState *s = NRF52_CLOCK(p);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint32_t src;
++
++    switch (task) {
++    case TASK_HFCLKSTART:
++        p->regs[HFCLKRUN / 4] = 1;
++        timer_mod_ns(&s->hfclk, now + HFXO_START_NS);
++        break;
++    case TASK_HFCLKSTOP:
++        /* The internal oscillator takes over */
++        p->regs[HFCLKRUN / 4] = 0;
++        p->regs[HFCLKSTAT / 4] = CLKSTAT_RUNNING;
++        timer_del(&s->hfclk);
++        break;
++    case TASK_LFCLKSTART:
++        src = p->regs[LFCLKSRC / 4] & 3;
++        p->regs[LFCLKRUN / 4] = 1;
++        p->regs[LFCLKSRCCOPY / 4] = src;
++        timer_mod_ns(&s->lfclk, now + (src == 1 ? LFXO_START_NS :
++                                       LFRC_START_NS));
++        break;
++    case TASK_LFCLKSTOP:
++        p->regs[LFCLKRUN / 4] = 0;
++        p->regs[LFCLKSTAT / 4] = 0;
++        timer_del(&s->lfclk);
++        break;
++    case TASK_CAL:
++        timer_mod_ns(&s->cal, now + LFRC_CAL_NS);
++        break;
++    case TASK_CTSTART:
++        timer_mod_ns(&s->ct, now + (p->regs[CTIV / 4] & 0x7f) *
++                     (250 * SCALE_MS));
++        break;
++    case TASK_CTSTOP:
++        timer_del(&s->ct);
++        break;
++    case TASK_CONSTLAT:
++    case TASK_LOWPWR:
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-clock: task 0x%03x\n", task * 4);
++        break;
++    }
++}
++
++static void clock_write(NRF52PeriphState *p, hwaddr reg, uint32_t value)
++{
++    switch (reg) {
++    case RESETREAS:
++        p->regs[reg / 4] &= ~value;
++        break;
++    case HFCLKRUN:
++    case HFCLKSTAT:
++    case LFCLKRUN:
++    case LFCLKSTAT:
++    case LFCLKSRCCOPY:
++        break;
++    case SYSTEMOFF:
++        qemu_log_mask(LOG_UNIMP, "nrf52-clock: System OFF\n");
++        break;
++    default:
++        p->regs[reg / 4] = value;
++        break;
++    }
++}
++
++static void clock_reset_hold(Object *obj, ResetType type)
++{
++    NRF52ClockState *s = NRF52_CLOCK(obj);
++    NRF52PeriphState *p = NRF52_PERIPH(obj);
++    uint32_t reason = 0, gpregret = 0, gpregret2 = 0;
++
++    /* A reset nobody requested is a power-on: nothing is retained */
++    if (s->reset_reason) {
++        reason = p->regs[RESETREAS / 4] | s->reset_reason;
++        gpregret = p->regs[GPREGRET / 4];
++        gpregret2 = p->regs[GPREGRET2 / 4];
++        s->reset_reason = 0;
++    }
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    p->regs[RESETREAS / 4] = reason;
++    p->regs[GPREGRET / 4] = gpregret;
++    p->regs[GPREGRET2 / 4] = gpregret2;
++    p->regs[HFCLKSTAT / 4] = CLKSTAT_RUNNING;
++    timer_del(&s->hfclk);
++    timer_del(&s->lfclk);
++    timer_del(&s->cal);
++    timer_del(&s->ct);
++}
++
++static void clock_init(Object *obj)
++{
++    NRF52ClockState *s = NRF52_CLOCK(obj);
++
++    timer_init_ns(&s->hfclk, QEMU_CLOCK_VIRTUAL, hfclk_started, s);
++    timer_init_ns(&s->lfclk, QEMU_CLOCK_VIRTUAL, lfclk_started, s);
++    timer_init_ns(&s->cal, QEMU_CLOCK_VIRTUAL, cal_done, s);
++    timer_init_ns(&s->ct, QEMU_CLOCK_VIRTUAL, ct_timeout, s);
++}
++
++static void clock_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 clock and power control";
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       clock_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->task = clock_task;
++    k->write = clock_write;
++}
++
++static const TypeInfo nrf52_clock_types[] = {
++    {
++        .name = TYPE_NRF52_CLOCK,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52ClockState),
++        .instance_init = clock_init,
++        .class_init = clock_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_clock_types)
+diff --git a/include/hw/misc/nrf52_clock.h b/include/hw/misc/nrf52_clock.h
+new file mode 100644
+index 0000000..0a21fba
+--- /dev/null
++++ b/include/hw/misc/nrf52_clock.h
+@@ -0,0 +1,22 @@
++/*
++ * nRF52 CLOCK and POWER
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_NRF52_CLOCK_H
++#define HW_MISC_NRF52_CLOCK_H
++
++#include "hw/misc/nrf52_periph.h"
++
++/* RESETREAS */
++#define NRF52_RESET_DOG     BIT(1)
++#define NRF52_RESET_SREQ    BIT(2)
++
++#define TYPE_NRF52_CLOCK "nrf52-clock"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52ClockState, NRF52_CLOCK)
++
++/* Reset the system and record why in RESETREAS */
++void nrf52_clock_reset_request(NRF52ClockState *s, uint32_t reason);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

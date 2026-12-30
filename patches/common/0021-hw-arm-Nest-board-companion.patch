@@ -1,7 +1,7 @@
-From a0b420f4d80faf2c803de36df9fc6ff555a41312 Mon Sep 17 00:00:00 2001
+From 86f7d57bc1d721b794000fa2b7e28802f1125162 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 21/21] hw/arm: Nest board companion
+Subject: [PATCH 21/23] hw/arm: Nest board companion
 
 The Nest boards' button, board lines, backplate-detect and piezo output
 carried over a chardev, shared by the i.MX-based machines.

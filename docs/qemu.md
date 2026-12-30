@@ -641,7 +641,8 @@ holds the models more than one board uses, `diamond3/` the rest.
 | common/0020 | `em35x-ncp`: the EM357 radio's SPI slave (ECSPI3) and its nRESET, nWAKE, nHOST_INT lines; the chip's SPI port (reply framing, nHOST_INT, deep sleep), the chardev carrying the byte stream; `protocol=spip`, Silicon Labs' EZSP-SPI framing on the same port, its answers and nHOST_INT from the model (`ui/ezsp_ncp.py`) |
 | common/0014 | i.MX PWM1-4 (the registers `pwm-imx` programs), PWM1's frequency and the piezo enable (GPIO1_IO05) reported on `flintstone.board` |
 | common/0009 | i.MX GPT: the counter runs on the virtual clock, so the guest's clock keeps real time while a device model holds the vCPU thread (the GPU's software draws) |
-| diamond3/0004 | `chardev-da14580`: the DA14580 BLE radio's UART transports and paired temperature sensors |
+| common/0023 | Bluetooth LE advertising channels between QEMU processes, on a netdev; see [the kr1](qemu-kr1.md#the-air) |
+| diamond3/0004 | `chardev-da14580`: the DA14580 BLE radio's UART transports, its scanner and paired temperature sensors |
 
 ## Debugging
 
@@ -663,7 +664,7 @@ holds the models more than one board uses, `diamond3/` the rest.
 
 The patches are the source of truth: `patches/common/` for models more
 than one board uses, then one directory per board (`diamond3`, `j49`,
-`mimxrt1061`, `onyx`), one patch per device model, applied in name
+`kr1`, `mimxrt1061`, `onyx`), one patch per device model, applied in name
 order. A change to a model revises the patch that introduced it; it is
 never a new patch on top. Only a new device model gets a new patch.
 
@@ -690,7 +691,7 @@ Regenerate the directories and rebuild:
 
 ```sh
 prev=98b060d
-for d in common diamond3 j49 mimxrt1061 onyx; do
+for d in common diamond3 j49 kr1 mimxrt1061 onyx; do
   rm ../patches/$d/*.patch
   git format-patch -q $prev..stack/$d -o ../patches/$d; prev=stack/$d
 done

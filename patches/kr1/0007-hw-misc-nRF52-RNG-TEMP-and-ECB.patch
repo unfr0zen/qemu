@@ -1,0 +1,217 @@
+From b8a19d20dc03732964cf268636fe17aec418846b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 07/13] hw/misc: nRF52 RNG, TEMP and ECB
+
+The random number generator, the die temperature sensor and the AES
+block encryptor: peripherals of one task and one result each.
+---
+ MAINTAINERS         |   1 +
+ hw/misc/meson.build |   1 +
+ hw/misc/nrf52_rng.c | 170 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 172 insertions(+)
+ create mode 100644 hw/misc/nrf52_rng.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 910aa7e..4867bee 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1296,6 +1296,7 @@ S: Orphan
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
+ F: hw/misc/nrf52_radio.c
++F: hw/misc/nrf52_rng.c
+ F: hw/nvram/nrf52_nvm.c
+ F: hw/timer/nrf52_timer.c
+ F: hw/watchdog/nrf52_wdt.c
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 2aad27c..48cf6ef 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -156,6 +156,7 @@ system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files(
+   'nrf52_clock.c',
+   'nrf52_periph.c',
+   'nrf52_radio.c',
++  'nrf52_rng.c',
+ ))
+ 
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
+diff --git a/hw/misc/nrf52_rng.c b/hw/misc/nrf52_rng.c
+new file mode 100644
+index 0000000..223b765
+--- /dev/null
++++ b/hw/misc/nrf52_rng.c
+@@ -0,0 +1,170 @@
++/*
++ * nRF52 RNG, TEMP and ECB: random numbers, die temperature and AES-128
++ *
++ * Reference: nRF52832 Product Specification, "RNG - Random number
++ * generator", "TEMP - Temperature sensor" and "ECB - AES electronic codebook
++ * mode encryption"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/guest-random.h"
++#include "qemu/timer.h"
++#include "crypto/aes.h"
++#include "exec/cpu-common.h"
++#include "hw/misc/nrf52_periph.h"
++
++/* All three start with task 0 and report the result with event 0 */
++#define TASK_START      0
++#define TASK_STOP       1
++#define EVENT_READY     0
++
++#define RNG_VALUE       0x508
++#define RNG_BYTE_NS     (120 * SCALE_US)
++
++#define TEMP_TEMP       0x508
++#define TEMP_NS         (36 * SCALE_US)
++#define TEMP_DIE        (25 * 4) /* in 0.25 degrees */
++
++#define ECB_DATAPTR     0x504
++
++#define TYPE_NRF52_RNG "nrf52-rng"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52RNGState, NRF52_RNG)
++
++/* Used by RNG and TEMP */
++struct NRF52RNGState {
++    NRF52PeriphState parent_obj;
++
++    QEMUTimer timer;
++};
++
++static const NRF52Short rng_shorts[] = {
++    { BIT(0), EVENT_READY, TASK_STOP },
++    { }
++};
++
++static void rng_after(NRF52RNGState *s, int64_t ns)
++{
++    timer_mod_ns(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++}
++
++static void rng_expire(void *opaque)
++{
++    NRF52PeriphState *p = opaque;
++    uint8_t value;
++
++    qemu_guest_getrandom_nofail(&value, sizeof(value));
++    p->regs[RNG_VALUE / 4] = value;
++    rng_after(NRF52_RNG(p), RNG_BYTE_NS);
++    nrf52_event(p, EVENT_READY);
++}
++
++static void rng_task(NRF52PeriphState *p, unsigned int task)
++{
++    if (task == TASK_START) {
++        rng_after(NRF52_RNG(p), RNG_BYTE_NS);
++    } else if (task == TASK_STOP) {
++        timer_del(&NRF52_RNG(p)->timer);
++    }
++}
++
++static void temp_expire(void *opaque)
++{
++    NRF52PeriphState *p = opaque;
++
++    p->regs[TEMP_TEMP / 4] = TEMP_DIE;
++    nrf52_event(p, EVENT_READY);
++}
++
++static void temp_task(NRF52PeriphState *p, unsigned int task)
++{
++    if (task == TASK_START) {
++        rng_after(NRF52_RNG(p), TEMP_NS);
++    } else if (task == TASK_STOP) {
++        timer_del(&NRF52_RNG(p)->timer);
++    }
++}
++
++/* ECBDATAPTR points to the key, the clear text and the cipher text */
++static void ecb_task(NRF52PeriphState *p, unsigned int task)
++{
++    uint32_t ptr = p->regs[ECB_DATAPTR / 4];
++    uint8_t data[3][AES_BLOCK_SIZE];
++    AES_KEY key;
++
++    if (task == TASK_START) {
++        cpu_physical_memory_read(ptr, data, 2 * AES_BLOCK_SIZE);
++        AES_set_encrypt_key(data[0], 128, &key);
++        AES_encrypt(data[1], data[2], &key);
++        cpu_physical_memory_write(ptr + 2 * AES_BLOCK_SIZE, data[2],
++                                  AES_BLOCK_SIZE);
++        nrf52_event(p, EVENT_READY);
++    }
++}
++
++static void rng_reset_hold(Object *obj, ResetType type)
++{
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    timer_del(&NRF52_RNG(obj)->timer);
++}
++
++static void rng_init(Object *obj)
++{
++    timer_init_ns(&NRF52_RNG(obj)->timer, QEMU_CLOCK_VIRTUAL, rng_expire, obj);
++}
++
++static void temp_init(Object *obj)
++{
++    timer_init_ns(&NRF52_RNG(obj)->timer, QEMU_CLOCK_VIRTUAL, temp_expire,
++                  obj);
++}
++
++static void rng_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 random number generator";
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       rng_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->shorts = rng_shorts;
++    k->task = rng_task;
++}
++
++static void temp_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 die temperature";
++    k->shorts = NULL;
++    k->task = temp_task;
++}
++
++static void ecb_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->desc = "nRF52 AES-128 ECB encryption";
++    NRF52_PERIPH_CLASS(klass)->task = ecb_task;
++}
++
++static const TypeInfo nrf52_rng_types[] = {
++    {
++        .name = TYPE_NRF52_RNG,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52RNGState),
++        .instance_init = rng_init,
++        .class_init = rng_class_init,
++    }, {
++        .name = "nrf52-temp",
++        .parent = TYPE_NRF52_RNG,
++        .instance_init = temp_init,
++        .class_init = temp_class_init,
++    }, {
++        .name = "nrf52-ecb",
++        .parent = TYPE_NRF52_PERIPH,
++        .class_init = ecb_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_rng_types)
+-- 
+2.54.0 (Apple Git-157)
+

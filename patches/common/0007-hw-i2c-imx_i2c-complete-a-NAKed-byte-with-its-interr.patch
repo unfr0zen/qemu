@@ -1,7 +1,7 @@
-From a428e2a6d5fc33431ca64eda92745f5bfd9a9676 Mon Sep 17 00:00:00 2001
+From 11f7ec60bacdf5dbedc117fa6181d8de199f6a49 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 07/21] hw/i2c: imx_i2c: complete a NAKed byte with its
+Subject: [PATCH 07/23] hw/i2c: imx_i2c: complete a NAKed byte with its
  interrupt
 
 A byte the slave NAKs still completes the transfer and raises the

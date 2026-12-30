@@ -1,7 +1,7 @@
-From f990fd8930ac5b9a464adb02267bbc02849b870e Mon Sep 17 00:00:00 2001
+From 13a036d04323de6cac7dcf8cd01145a4abd53731 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 05/21] hw/char: imx_serial: SDMA transfers and the i.MX6UL
+Subject: [PATCH 05/23] hw/char: imx_serial: SDMA transfers and the i.MX6UL
  UART pads
 
 DMA requests for the SDMA UART scripts (RX while data is pending and

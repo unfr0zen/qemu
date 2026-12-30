@@ -1,7 +1,7 @@
-From f4c174e1b8cde57e1c161e5205612c7e8d269129 Mon Sep 17 00:00:00 2001
+From 075f503858e35dea59e07706d91d9ed66e46c19b Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 04/21] hw/sd: SDIO cards and their card interrupt
+Subject: [PATCH 04/23] hw/sd: SDIO cards and their card interrupt
 
 SDIO support in the SD core and SDHCI for the Wi-Fi chips on the Nest
 boards: CMD5/CMD52/CMD53, function 0 CCCR/CIS with vendor space past the

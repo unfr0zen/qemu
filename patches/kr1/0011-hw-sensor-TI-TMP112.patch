@@ -1,0 +1,206 @@
+From 90a858b70923d32d093a827077f960581c75c1fd Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:29 -0500
+Subject: [PATCH 11/13] hw/sensor: TI TMP112
+
+A 12-bit I2C thermometer. The "temperature" property sets what it
+measures, in millidegrees Celsius.
+---
+ MAINTAINERS           |   1 +
+ hw/sensor/Kconfig     |   4 ++
+ hw/sensor/meson.build |   1 +
+ hw/sensor/tmp112.c    | 145 ++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 151 insertions(+)
+ create mode 100644 hw/sensor/tmp112.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index d3b3c54..c8571b5 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1301,6 +1301,7 @@ F: hw/misc/nrf52_periph.c
+ F: hw/misc/nrf52_radio.c
+ F: hw/misc/nrf52_rng.c
+ F: hw/nvram/nrf52_nvm.c
++F: hw/sensor/tmp112.c
+ F: hw/timer/nrf52_timer.c
+ F: hw/watchdog/nrf52_wdt.c
+ F: include/hw/misc/nrf52_clock.h
+diff --git a/hw/sensor/Kconfig b/hw/sensor/Kconfig
+index bc6331b..651d830 100644
+--- a/hw/sensor/Kconfig
++++ b/hw/sensor/Kconfig
+@@ -3,6 +3,10 @@ config TMP105
+     depends on I2C
+     default y if I2C_DEVICES
+ 
++config TMP112
++    bool
++    depends on I2C
++
+ config TMP421
+     bool
+     depends on I2C
+diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
+index 420fdc3..32ac456 100644
+--- a/hw/sensor/meson.build
++++ b/hw/sensor/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(when: 'CONFIG_TMP105', if_true: files('tmp105.c'))
++system_ss.add(when: 'CONFIG_TMP112', if_true: files('tmp112.c'))
+ system_ss.add(when: 'CONFIG_TMP421', if_true: files('tmp421.c'))
+ system_ss.add(when: 'CONFIG_DPS310', if_true: files('dps310.c'))
+ system_ss.add(when: 'CONFIG_EMC141X', if_true: files('emc141x.c'))
+diff --git a/hw/sensor/tmp112.c b/hw/sensor/tmp112.c
+new file mode 100644
+index 0000000..1e81f1a
+--- /dev/null
++++ b/hw/sensor/tmp112.c
+@@ -0,0 +1,145 @@
++/*
++ * Texas Instruments TMP112 temperature sensor
++ *
++ * Continuous conversion only: the alert output is not modelled.
++ *
++ * Reference: TI SBOS473
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/bitops.h"
++#include "hw/i2c/i2c.h"
++#include "qom/object.h"
++
++enum { REG_TEMPERATURE, REG_CONFIG, REG_T_LOW, REG_T_HIGH, NUM_REGS };
++
++#define CONFIG_EM       BIT(4)  /* extended mode: 13-bit readings */
++#define CONFIG_RO       0x6020  /* resolution and alert */
++
++#define TYPE_TMP112 "tmp112"
++OBJECT_DECLARE_SIMPLE_TYPE(TMP112State, TMP112)
++
++struct TMP112State {
++    I2CSlave parent_obj;
++
++    int32_t millicelsius;
++    uint16_t regs[NUM_REGS];
++    uint8_t pointer;
++    /* Bytes so far in this transfer, pointer byte included when writing */
++    unsigned int count;
++};
++
++static uint16_t tmp112_read_reg(TMP112State *s)
++{
++    bool extended = s->regs[REG_CONFIG] & CONFIG_EM;
++    int limit = extended ? 4095 : 2047;
++    int value;
++
++    if (s->pointer != REG_TEMPERATURE) {
++        return s->regs[s->pointer];
++    }
++    /* 0.0625 degrees per bit, left-aligned, with bit 0 set in extended mode */
++    value = MIN(s->millicelsius * 2 / 125, limit);
++    return extended ? value << 3 | 1 : value << 4;
++}
++
++static uint8_t tmp112_recv(I2CSlave *i2c)
++{
++    TMP112State *s = TMP112(i2c);
++
++    return tmp112_read_reg(s) >> (s->count++ & 1 ? 0 : 8);
++}
++
++static int tmp112_send(I2CSlave *i2c, uint8_t data)
++{
++    TMP112State *s = TMP112(i2c);
++    unsigned int byte = s->count++;
++    uint16_t *reg;
++
++    if (!byte) {
++        s->pointer = data & 3;
++        return 0;
++    }
++    reg = &s->regs[s->pointer];
++    if (byte <= 2 && s->pointer != REG_TEMPERATURE) {
++        *reg = deposit32(*reg, byte == 1 ? 8 : 0, 8, data);
++        if (s->pointer == REG_CONFIG) {
++            *reg |= CONFIG_RO;
++        }
++    }
++    return 0;
++}
++
++static int tmp112_event(I2CSlave *i2c, enum i2c_event event)
++{
++    TMP112(i2c)->count = 0;
++    return 0;
++}
++
++static void tmp112_get_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    visit_type_int32(v, name, &TMP112(obj)->millicelsius, errp);
++}
++
++static void tmp112_set_temperature(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    int32_t value;
++
++    if (!visit_type_int32(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -55000 || value > 150000) {
++        error_setg(errp, "temperature must be from -55000 to 150000");
++        return;
++    }
++    TMP112(obj)->millicelsius = value;
++}
++
++static void tmp112_reset(DeviceState *dev)
++{
++    TMP112State *s = TMP112(dev);
++
++    s->regs[REG_CONFIG] = 0x60a0;
++    s->regs[REG_T_LOW] = 0x4b00;
++    s->regs[REG_T_HIGH] = 0x5000;
++    s->pointer = 0;
++    s->count = 0;
++}
++
++static void tmp112_init(Object *obj)
++{
++    TMP112(obj)->millicelsius = 21000;
++    /* In millidegrees Celsius */
++    object_property_add(obj, "temperature", "int32", tmp112_get_temperature,
++                        tmp112_set_temperature, NULL, NULL);
++}
++
++static void tmp112_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "TMP112 temperature sensor";
++    device_class_set_legacy_reset(dc, tmp112_reset);
++    k->event = tmp112_event;
++    k->recv = tmp112_recv;
++    k->send = tmp112_send;
++}
++
++static const TypeInfo tmp112_types[] = {
++    {
++        .name = TYPE_TMP112,
++        .parent = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(TMP112State),
++        .instance_init = tmp112_init,
++        .class_init = tmp112_class_init,
++    },
++};
++
++DEFINE_TYPES(tmp112_types)
+-- 
+2.54.0 (Apple Git-157)
+

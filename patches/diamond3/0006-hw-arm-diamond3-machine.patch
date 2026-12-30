@@ -1,4 +1,4 @@
-From 427cba21fc94eb40c6fcf80f307d14184ab1e27d Mon Sep 17 00:00:00 2001
+From f9c2a7582a616eb647a24d0e60d926678415cc9b Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 6/6] hw/arm: diamond3 machine
@@ -10,9 +10,9 @@ magwheel, BCM43341 on usdhc2, LM3695, EM357 radio, DA14580 BLE radio,
 piezo on PWM1, backplate detect and USB.
 ---
  hw/arm/Kconfig      |  10 +
- hw/arm/flintstone.c | 625 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/arm/flintstone.c | 645 ++++++++++++++++++++++++++++++++++++++++++++
  hw/arm/meson.build  |   1 +
- 3 files changed, 636 insertions(+)
+ 3 files changed, 656 insertions(+)
  create mode 100644 hw/arm/flintstone.c
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
@@ -38,10 +38,10 @@ index 2253801..c2af75a 100644
      default y
 diff --git a/hw/arm/flintstone.c b/hw/arm/flintstone.c
 new file mode 100644
-index 0000000..de69890
+index 0000000..2aee733
 --- /dev/null
 +++ b/hw/arm/flintstone.c
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,645 @@
 +/*
 + * Nest Display-3.4 ("Flintstone") machine — i.MX6SX board emulation.
 + *
@@ -101,6 +101,7 @@ index 0000000..de69890
 +    char *boot_rom;
 +    bool ble_hci_test;
 +    bool temperature_sensors;
++    char *ble_netdev;
 +};
 +
 +static bool flintstone_get_sensors(Object *obj, Error **errp)
@@ -111,6 +112,18 @@ index 0000000..de69890
 +static void flintstone_set_sensors(Object *obj, bool value, Error **errp)
 +{
 +    FLINTSTONE_MACHINE(obj)->temperature_sensors = value;
++}
++
++static char *flintstone_get_ble_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(FLINTSTONE_MACHINE(obj)->ble_netdev);
++}
++
++static void flintstone_set_ble_netdev(Object *obj, const char *value,
++                                      Error **errp)
++{
++    g_free(FLINTSTONE_MACHINE(obj)->ble_netdev);
++    FLINTSTONE_MACHINE(obj)->ble_netdev = g_strdup(value);
 +}
 +
 +static bool flintstone_get_ble_hci_test(Object *obj, Error **errp)
@@ -155,6 +168,7 @@ index 0000000..de69890
 +{
 +    g_free(FLINTSTONE_MACHINE(obj)->usb0_hostchar);
 +    g_free(FLINTSTONE_MACHINE(obj)->boot_rom);
++    g_free(FLINTSTONE_MACHINE(obj)->ble_netdev);
 +}
 +
 +/*
@@ -492,6 +506,10 @@ index 0000000..de69890
 +        object_property_set_bool(OBJECT(ble), "temperature-sensors",
 +                                 fms->temperature_sensors,
 +                                 &error_fatal);
++        if (fms->ble_netdev) {
++            object_property_set_str(OBJECT(ble), "netdev", fms->ble_netdev,
++                                    &error_fatal);
++        }
 +        qdev_prop_set_chr(DEVICE(&FSL_IMX6SX(soc)->uart[4]), "chardev", ble);
 +    }
 +    if (FLINTSTONE_MACHINE(machine)->usb0_hostchar) {
@@ -636,6 +654,8 @@ index 0000000..de69890
 +    object_class_property_add_bool(oc, "temperature-sensors",
 +                                   flintstone_get_sensors,
 +                                   flintstone_set_sensors);
++    object_class_property_add_str(oc, "ble-netdev", flintstone_get_ble_netdev,
++                                  flintstone_set_ble_netdev);
 +    object_class_property_add_bool(oc, "ble-hci-test",
 +                                   flintstone_get_ble_hci_test,
 +                                   flintstone_set_ble_hci_test);

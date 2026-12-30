@@ -1,7 +1,7 @@
-From 818195a99bf4fe7c86a100d91364897a58e4c603 Mon Sep 17 00:00:00 2001
+From 760310d5b4efe119755c0955f4d40268e728f55a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 2/8] hw/misc: i.MX6UL IOMUXC
+Subject: [PATCH 2/9] hw/misc: i.MX6UL IOMUXC
 
 The i.MX6UL IOMUXC's UART pad routing.
 ---
@@ -14,7 +14,7 @@ The i.MX6UL IOMUXC's UART pad routing.
  create mode 100644 include/hw/misc/imx6ul_iomuxc.h
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index dd0f372..8694819 100644
+index b2cdd51..f6e2685 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
 @@ -919,8 +919,10 @@ S: Odd Fixes
@@ -156,7 +156,7 @@ index 0000000..5a645f1
 +
 +type_init(imx6ul_iomuxc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 3942478..66e5193 100644
+index 48cf6ef..36f0387 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -64,6 +64,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(

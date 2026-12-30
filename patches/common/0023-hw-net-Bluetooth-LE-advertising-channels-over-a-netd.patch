@@ -1,0 +1,287 @@
+From 40e265c31c2cd87d2a371d3166fe4b7e91cb57ee Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:59:55 -0500
+Subject: [PATCH 23/23] hw/net: Bluetooth LE advertising channels over a netdev
+
+A medium for the radio models of machines in different QEMU processes:
+link layer packets with their channel, power and CRC, in pcap's
+LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR layout. Receivers get advertising PDUs
+with a good CRC, and share the scan schedule and the conversion to an
+advertising report.
+---
+ hw/net/ble_air.c         | 181 +++++++++++++++++++++++++++++++++++++++
+ hw/net/meson.build       |   1 +
+ include/hw/net/ble_air.h |  61 +++++++++++++
+ 3 files changed, 243 insertions(+)
+ create mode 100644 hw/net/ble_air.c
+ create mode 100644 include/hw/net/ble_air.h
+
+diff --git a/hw/net/ble_air.c b/hw/net/ble_air.c
+new file mode 100644
+index 0000000..514caf7
+--- /dev/null
++++ b/hw/net/ble_air.c
+@@ -0,0 +1,181 @@
++/*
++ * Bluetooth LE advertising channels over a netdev
++ *
++ * Radios in different QEMU processes share a netdev network, such as a
++ * socket multicast group. A frame is one packet in the layout of pcap's
++ * LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR, so that Wireshark opens what
++ * filter-dump captures: the RF channel, the transmit power in dBm, noise
++ * power, access address offenses, reference access address, flags, and the
++ * packet from its access address to its CRC.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "net/net.h"
++#include "hw/net/ble_air.h"
++
++#define PHDR_POWER          1
++#define PHDR_REFERENCE      4
++#define PHDR_FLAGS          8
++#define PHDR_LEN            10
++#define ACCESS_ADDRESS_LEN  4
++#define CRC_LEN             3
++#define FRAME_OVERHEAD      (PHDR_LEN + ACCESS_ADDRESS_LEN + CRC_LEN)
++
++#define FLAG_DEWHITENED     0x0001
++#define FLAG_POWER_VALID    0x0002
++#define FLAG_REFERENCE_VALID 0x0010
++#define FLAG_CRC_CHECKED    0x0400
++#define FLAG_CRC_VALID      0x0800
++
++/* Two rooms apart, in dB */
++#define PATH_LOSS           50
++
++struct BleAir {
++    NICState *nic;
++    NICConf conf;
++    MemReentrancyGuard reentrancy_guard;
++    BleAirReceive *receive;
++    void *opaque;
++};
++
++/* The CRC as it goes on air, least significant byte first */
++static uint32_t ble_crc(uint32_t init, const uint8_t *pdu, unsigned int len)
++{
++    uint32_t crc = revbit32(init) >> 8;
++
++    for (unsigned int i = 0; i < len; i++) {
++        crc ^= pdu[i];
++        for (int bit = 0; bit < 8; bit++) {
++            crc = crc >> 1 ^ (crc & 1 ? 0xda6000 : 0);
++        }
++    }
++    return crc;
++}
++
++/* The advertising channel at an RF channel, or 0 */
++static unsigned int adv_channel(uint8_t rf_channel)
++{
++    switch (rf_channel) {
++    case 0:
++        return 37;
++    case 12:
++        return 38;
++    case 39:
++        return 39;
++    default:
++        return 0;
++    }
++}
++
++static ssize_t ble_air_receive(NetClientState *nc, const uint8_t *buf,
++                               size_t size)
++{
++    BleAir *air = qemu_get_nic_opaque(nc);
++    const uint8_t *pdu = buf + PHDR_LEN + ACCESS_ADDRESS_LEN;
++    unsigned int len = size - FRAME_OVERHEAD;
++    unsigned int channel;
++    uint8_t crc[CRC_LEN];
++
++    if (!air->receive || size < FRAME_OVERHEAD + BLE_PDU_HEADER ||
++        size > FRAME_OVERHEAD + BLE_PDU_MAX) {
++        return size;
++    }
++    st24_le_p(crc, ble_crc(BLE_ADV_CRC_INIT, pdu, len));
++    channel = adv_channel(buf[0]);
++    if (channel && ldl_le_p(buf + PHDR_LEN) == BLE_ADV_ACCESS_ADDRESS &&
++        pdu[1] == len - BLE_PDU_HEADER &&
++        !memcmp(pdu + len, crc, CRC_LEN)) {
++        air->receive(air->opaque, channel,
++                     MAX((int8_t)buf[PHDR_POWER] - PATH_LOSS, -127),
++                     pdu, len);
++    }
++    return size;
++}
++
++static NetClientInfo ble_air_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = ble_air_receive,
++};
++
++BleAir *ble_air_join(const char *netdev, const char *model,
++                     BleAirReceive *receive, void *opaque, Error **errp)
++{
++    NetClientState *peer = qemu_find_netdev(netdev);
++    BleAir *air;
++
++    if (!peer) {
++        error_setg(errp, "netdev '%s' not found", netdev);
++        return NULL;
++    }
++    if (peer->peer) {
++        error_setg(errp, "netdev '%s' is in use", netdev);
++        return NULL;
++    }
++    air = g_new0(BleAir, 1);
++    air->receive = receive;
++    air->opaque = opaque;
++    air->conf.peers.ncs[0] = peer;
++    air->conf.peers.queues = 1;
++    air->nic = qemu_new_nic(&ble_air_info, &air->conf, model, NULL,
++                            &air->reentrancy_guard, air);
++    qemu_get_queue(air->nic)->do_not_pad = true;
++    return air;
++}
++
++void ble_air_send(BleAir *air, unsigned int rf_channel, int8_t power,
++                  uint32_t access_address, uint32_t crc_init,
++                  const uint8_t *pdu, unsigned int len)
++{
++    uint8_t frame[FRAME_OVERHEAD + BLE_PDU_MAX] = { rf_channel };
++
++    assert(len <= BLE_PDU_MAX);
++    frame[PHDR_POWER] = power;
++    stl_le_p(frame + PHDR_REFERENCE, access_address);
++    stw_le_p(frame + PHDR_FLAGS, FLAG_DEWHITENED | FLAG_POWER_VALID |
++             FLAG_REFERENCE_VALID | FLAG_CRC_CHECKED | FLAG_CRC_VALID);
++    stl_le_p(frame + PHDR_LEN, access_address);
++    memcpy(frame + PHDR_LEN + ACCESS_ADDRESS_LEN, pdu, len);
++    st24_le_p(frame + PHDR_LEN + ACCESS_ADDRESS_LEN + len,
++              ble_crc(crc_init, pdu, len));
++    qemu_send_packet(qemu_get_queue(air->nic), frame, FRAME_OVERHEAD + len);
++}
++
++unsigned int ble_scan_channel(int64_t elapsed, int64_t interval,
++                              int64_t window)
++{
++    if (elapsed < 0 || elapsed % interval >= window) {
++        return 0;
++    }
++    return 37 + elapsed / interval % 3;
++}
++
++unsigned int ble_adv_report(const uint8_t *pdu, unsigned int len,
++                            uint8_t *report)
++{
++    static const uint8_t event_types[] = {
++        [BLE_ADV_IND] = 0,
++        [BLE_ADV_SCAN_IND] = 2,
++        [BLE_ADV_NONCONN_IND] = 3,
++        [BLE_SCAN_RSP] = 4,
++    };
++    unsigned int type = pdu[0] & 0xf;
++    unsigned int data = len - BLE_PDU_HEADER - BLE_ADDR_LEN;
++
++    if (len < BLE_PDU_HEADER + BLE_ADDR_LEN || data > BLE_ADV_DATA_MAX ||
++        type >= ARRAY_SIZE(event_types) ||
++        (type != BLE_ADV_IND && !event_types[type])) {
++        return 0;
++    }
++    report[0] = event_types[type];
++    report[1] = !!(pdu[0] & BLE_PDU_TXADD);
++    memcpy(report + 2, pdu + BLE_PDU_HEADER, BLE_ADDR_LEN);
++    report[2 + BLE_ADDR_LEN] = data;
++    memcpy(report + BLE_REPORT_HEADER, pdu + BLE_PDU_HEADER + BLE_ADDR_LEN,
++           data);
++    return BLE_REPORT_HEADER + data;
++}
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index a8b280d..f8929c4 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -18,6 +18,7 @@ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('net_tx_pkt.c', 'net_rx
+ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
+ 
+ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
++system_ss.add(files('ble_air.c'))
+ system_ss.add(when: 'CONFIG_BCM43341', if_true: files('bcm43341.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
+ system_ss.add(when: 'CONFIG_LAN9118_PHY', if_true: files('lan9118_phy.c'))
+diff --git a/include/hw/net/ble_air.h b/include/hw/net/ble_air.h
+new file mode 100644
+index 0000000..d4e89f2
+--- /dev/null
++++ b/include/hw/net/ble_air.h
+@@ -0,0 +1,61 @@
++/*
++ * Bluetooth LE advertising channels over a netdev
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_NET_BLE_AIR_H
++#define HW_NET_BLE_AIR_H
++
++#define BLE_ADV_ACCESS_ADDRESS  0x8e89bed6
++#define BLE_ADV_CRC_INIT        0x555555
++
++/* Advertising physical channel PDU: header, AdvA and AdvData */
++#define BLE_PDU_HEADER          2
++#define BLE_ADDR_LEN            6
++#define BLE_ADV_DATA_MAX        31
++#define BLE_PDU_MAX             (BLE_PDU_HEADER + 255)
++
++/* PDU type, the low four bits of the header, and TxAdd */
++#define BLE_ADV_IND             0
++#define BLE_ADV_DIRECT_IND      1
++#define BLE_ADV_NONCONN_IND     2
++#define BLE_SCAN_RSP            4
++#define BLE_ADV_SCAN_IND        6
++#define BLE_PDU_TXADD           0x40
++
++typedef struct BleAir BleAir;
++
++/* An advertising PDU with a good CRC; channel is 37, 38 or 39 */
++typedef void BleAirReceive(void *opaque, unsigned int channel, int8_t rssi,
++                           const uint8_t *pdu, unsigned int len);
++
++/*
++ * Attach a radio to the netdev with this ID. Every radio on the same network
++ * hears every other one. @receive is NULL for a radio that only transmits.
++ */
++BleAir *ble_air_join(const char *netdev, const char *model,
++                     BleAirReceive *receive, void *opaque, Error **errp);
++
++/* A 1 Mbit/s packet on 2402 + 2 * rf_channel MHz, power in dBm */
++void ble_air_send(BleAir *air, unsigned int rf_channel, int8_t power,
++                  uint32_t access_address, uint32_t crc_init,
++                  const uint8_t *pdu, unsigned int len);
++
++/*
++ * The advertising channel a scanner listens on, or 0 between windows: it
++ * starts on channel 37 and moves to the next one every interval.
++ */
++unsigned int ble_scan_channel(int64_t elapsed, int64_t interval,
++                              int64_t window);
++
++/*
++ * Convert a received PDU to the body of an LE advertising report: event
++ * type, address type, address, data length, data. Returns its length, or 0
++ * if the PDU is not an advertisement a scanner reports.
++ */
++#define BLE_REPORT_HEADER       (3 + BLE_ADDR_LEN)
++#define BLE_REPORT_MAX          (BLE_REPORT_HEADER + BLE_ADV_DATA_MAX)
++unsigned int ble_adv_report(const uint8_t *pdu, unsigned int len,
++                            uint8_t *report);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

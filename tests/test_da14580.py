@@ -5,9 +5,13 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+from ble_air import ADDRESS, Air, crc, sensor_data  # noqa: E402
 
 UART = 0x021f4000
 GPIO = 0x020ac000
@@ -19,8 +23,13 @@ class DA14580Tests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="da14580-")
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
+        self.air = Air(root)
+        self.addCleanup(self.air.close)
+        machine = ["-M", "diamond3"]
+        if "air" in self._testMethodName:
+            machine = self.air.arguments("diamond3")
         self.proc = subprocess.Popen([
-            os.environ["QEMU_SYSTEM_ARM"], "-M", "diamond3", "-accel", "qtest",
+            os.environ["QEMU_SYSTEM_ARM"], *machine, "-accel", "qtest",
             "-display", "none", "-nodefaults",
             "-qtest", f"unix:{root}/qtest,server=on,wait=off",
             "-qmp", f"unix:{root}/qmp,server=on,wait=off",
@@ -176,6 +185,80 @@ class DA14580Tests(unittest.TestCase):
         reply(12, b"\x01")
         self.command("clock_step 3000000000")
         self.assertFalse(self.read(UART + 0x98) & 1)
+
+    def nest(self, opcode, body=b""):
+        self.send(struct.pack("<BHHHHH", 5, 0xc801, 0x32, 0x3f,
+                              2 + len(body), opcode) + body)
+
+    def scan_air(self, window_ms, period_s):
+        """Start the central role for two sensors, no weaker than -90 dBm."""
+        self.download(gapm=False)
+        self.nest(1, struct.pack("<5xI", 1) + bytes([256 - 90, 1, 0]) +
+                  struct.pack("<II", 0xfeaf, 0))
+        self.assertEqual(self.receive(13)[-2:], b"\x00\x01")
+        self.nest(0x3c, struct.pack("<BHH", 2, 1, 0x1234))
+        self.nest(0x3d, struct.pack("<HH", window_ms, period_s))
+        self.nest(9)
+        self.assertEqual(self.receive(12)[9:], b"\x0b\x00\x01")
+
+    def assert_reports(self, *expected):
+        for data, rssi in expected:
+            report = self.receive(9 + 43)
+            self.assertEqual(report[9:], b"\x11\x00\x03\x01" + ADDRESS +
+                             bytes([len(data)]) + data.ljust(31, b"\0") +
+                             bytes([256 + rssi]))
+
+    def assert_quiet(self):
+        self.assertEqual(self.pending, b"")
+        self.assertFalse(self.read(UART + 0x98) & 1)
+
+    def test_air_scan_filter(self):
+        self.scan_air(1000, 1)
+        good = sensor_data(0x1234, 1)
+        for data, options in (
+                (sensor_data(2), {}),
+                (sensor_data(1, service=0xfeb0), {}),
+                (good, {"channel": 38}),
+                (good, {"power": -41}),
+                (good, {"pdu_type": 6}),
+                (good, {"corrupt": 1}),
+                (good, {"corrupt": 0x80})):
+            self.air.send(data, **options)
+        self.air.send(good, power=-40)
+        self.assert_reports((good, -90))
+        # The two sides agree on CRCs whatever their top bit.
+        beacons = [sensor_data(1, counter) for counter in range(16)]
+        tops = {crc(bytes([0x42, 6 + len(b)]) + ADDRESS + b)[2] >> 7
+                for b in beacons}
+        self.assertEqual(tops, {0, 1})
+        for beacon in beacons:
+            self.air.send(beacon)
+            self.assert_reports((beacon, -50))
+        self.assert_quiet()
+
+    def test_air_scan_window(self):
+        self.scan_air(10500, 300)
+        beacons = [sensor_data(1, counter) for counter in range(14)]
+        for beacon in beacons[:13]:
+            self.air.send(beacon)
+        self.air.settle()
+        self.command("clock_step 10300000000")
+        # The scanner moves on to channel 38 after 10.24 s.
+        self.assert_quiet()
+        self.command("clock_step 200000000")
+        self.assert_reports(*((beacon, -50) for beacon in beacons[:12]))
+        self.assert_quiet()
+        self.air.send(beacons[12])
+        self.air.settle()
+        self.command("clock_step 289000000000")
+        self.assert_quiet()
+        self.command("clock_step 1000000000")
+        self.air.send(beacons[13])
+        self.air.settle()
+        self.command("clock_step 10500000000")
+        self.assert_reports((beacons[13], -50))
+        self.nest(10)
+        self.assertEqual(self.receive(12)[9:], b"\x0c\x00\x01")
 
     def hci(self, opcode, payload=b""):
         self.send(b"\x01" + struct.pack("<HB", opcode, len(payload)) + payload)

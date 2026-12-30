@@ -1,7 +1,7 @@
-From 3b4265a64122e2b847c7941bc46dcdc39332bff4 Mon Sep 17 00:00:00 2001
+From bad9645435b4501a8068b0b149370f07cfed8a7e Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 13/21] hw/misc: i.MX6 MMDC
+Subject: [PATCH 13/23] hw/misc: i.MX6 MMDC
 
 The MMDC registers the kernel and U-Boot use: MAPSR.PSS following the
 power-saving request, the suspend code's self-refresh handshake, and the

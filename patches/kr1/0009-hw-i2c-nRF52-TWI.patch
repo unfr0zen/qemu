@@ -1,0 +1,286 @@
+From 5c7d8551364444c61beb781af06ff6b38b1da9e6 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 09/13] hw/i2c: nRF52 TWI
+
+The byte-at-a-time I2C master. The DMA master at the same address, TWIM,
+is not modelled.
+---
+ MAINTAINERS        |   1 +
+ hw/i2c/meson.build |   1 +
+ hw/i2c/nrf52_twi.c | 239 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 241 insertions(+)
+ create mode 100644 hw/i2c/nrf52_twi.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 68d252c..4c75380 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1294,6 +1294,7 @@ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/gpio/nrf52_gpio.c
++F: hw/i2c/nrf52_twi.c
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
+ F: hw/misc/nrf52_radio.c
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index 9f9025c..4c12e83 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -10,6 +10,7 @@ i2c_ss.add(when: 'CONFIG_IMX_I2C', if_true: files('imx_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_MPC_I2C', if_true: files('mpc_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_ALLWINNER_I2C', if_true: files('allwinner-i2c.c'))
+ i2c_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('microbit_i2c.c'))
++i2c_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_twi.c'))
+ i2c_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_smbus.c'))
+ i2c_ss.add(when: 'CONFIG_SMBUS_EEPROM', if_true: files('smbus_eeprom.c'))
+ i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
+diff --git a/hw/i2c/nrf52_twi.c b/hw/i2c/nrf52_twi.c
+new file mode 100644
+index 0000000..812a0b4
+--- /dev/null
++++ b/hw/i2c/nrf52_twi.c
+@@ -0,0 +1,239 @@
++/*
++ * nRF52 TWI, the I2C master without DMA
++ *
++ * The TWIM and SPI peripherals at the same address are not modelled.
++ *
++ * Reference: nRF52832 Product Specification, "TWI - I2C compatible two-wire
++ * interface"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/nrf52_periph.h"
++
++#define TASK_STARTRX    0
++#define TASK_STARTTX    2
++#define TASK_STOP       5
++#define TASK_SUSPEND    7
++#define TASK_RESUME     8
++
++#define EVENT_STOPPED   1
++#define EVENT_RXDREADY  2
++#define EVENT_TXDSENT   7
++#define EVENT_ERROR     9
++#define EVENT_BB        14
++#define EVENT_SUSPENDED 18
++
++#define ERRORSRC        0x4c4
++#define ENABLE          0x500
++#define RXD             0x518
++#define TXD             0x51c
++#define FREQUENCY       0x524
++#define ADDRESS         0x588
++
++#define ENABLE_TWI      5
++#define ERROR_ANACK     BIT(1)
++#define ERROR_DNACK     BIT(2)
++
++#define TYPE_NRF52_TWI "nrf52-twi"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52TWIState, NRF52_TWI)
++
++struct NRF52TWIState {
++    NRF52PeriphState parent_obj;
++
++    I2CBus *bus;
++    /* The transfer of the address or a byte, or the stop condition */
++    QEMUTimer timer;
++    enum { TWI_IDLE, TWI_ADDRESS, TWI_TX, TWI_RX, TWI_STOP } pending;
++    bool receiving;
++    bool suspended;
++    bool stopping;
++    bool txd_full;
++};
++
++static const NRF52Short twi_shorts[] = {
++    { BIT(0), EVENT_BB, TASK_SUSPEND },
++    { BIT(1), EVENT_BB, TASK_STOP },
++    { }
++};
++
++/* Occupy the bus for nine bits, then act on @what */
++static void twi_begin(NRF52TWIState *s, int what)
++{
++    /* FREQUENCY is a fraction of 16 MHz */
++    uint32_t hz = muldiv64(NRF52_PERIPH(s)->regs[FREQUENCY / 4], 16000000,
++                           UINT32_MAX);
++
++    s->pending = what;
++    timer_mod_ns(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                 9 * NANOSECONDS_PER_SECOND / MAX(hz, 100000));
++}
++
++static void twi_error(NRF52TWIState *s, uint32_t source)
++{
++    NRF52_PERIPH(s)->regs[ERRORSRC / 4] |= source;
++    nrf52_event(NRF52_PERIPH(s), EVENT_ERROR);
++}
++
++/* With no transfer under way, start the next one that is due */
++static void twi_continue(NRF52TWIState *s)
++{
++    if (s->pending != TWI_IDLE) {
++        return;
++    }
++    if (s->stopping) {
++        twi_begin(s, TWI_STOP);
++    } else if (i2c_bus_busy(s->bus) && !s->suspended) {
++        if (s->receiving) {
++            twi_begin(s, TWI_RX);
++        } else if (s->txd_full) {
++            twi_begin(s, TWI_TX);
++        }
++    }
++}
++
++static void twi_expire(void *opaque)
++{
++    NRF52TWIState *s = opaque;
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++    int done = s->pending;
++
++    s->pending = TWI_IDLE;
++    switch (done) {
++    case TWI_ADDRESS:
++        if (i2c_start_transfer(s->bus, p->regs[ADDRESS / 4] & 0x7f,
++                               s->receiving)) {
++            twi_error(s, ERROR_ANACK);
++        }
++        break;
++    case TWI_TX:
++        s->txd_full = false;
++        if (i2c_send(s->bus, p->regs[TXD / 4])) {
++            twi_error(s, ERROR_DNACK);
++        } else {
++            nrf52_event(p, EVENT_TXDSENT);
++        }
++        break;
++    case TWI_RX:
++        p->regs[RXD / 4] = i2c_recv(s->bus);
++        nrf52_event(p, EVENT_BB);
++        nrf52_event(p, EVENT_RXDREADY);
++        break;
++    case TWI_STOP:
++        i2c_end_transfer(s->bus);
++        s->stopping = false;
++        s->suspended = false;
++        s->txd_full = false;
++        nrf52_event(p, EVENT_STOPPED);
++        break;
++    }
++    twi_continue(s);
++}
++
++static void twi_task(NRF52PeriphState *p, unsigned int task)
++{
++    NRF52TWIState *s = NRF52_TWI(p);
++
++    if (p->regs[ENABLE / 4] != ENABLE_TWI) {
++        qemu_log_mask(LOG_UNIMP, "nrf52-twi: task 0x%03x with ENABLE %u\n",
++                      task * 4, p->regs[ENABLE / 4]);
++        return;
++    }
++    switch (task) {
++    case TASK_STARTRX:
++    case TASK_STARTTX:
++        s->receiving = task == TASK_STARTRX;
++        s->suspended = false;
++        s->stopping = false;
++        s->txd_full = false;
++        twi_begin(s, TWI_ADDRESS);
++        break;
++    case TASK_STOP:
++        s->stopping = true;
++        break;
++    case TASK_SUSPEND:
++        s->suspended = true;
++        nrf52_event(p, EVENT_SUSPENDED);
++        break;
++    case TASK_RESUME:
++        s->suspended = false;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-twi: task 0x%03x\n", task * 4);
++        break;
++    }
++    twi_continue(s);
++}
++
++static void twi_write(NRF52PeriphState *p, hwaddr reg, uint32_t value)
++{
++    NRF52TWIState *s = NRF52_TWI(p);
++
++    switch (reg) {
++    case ERRORSRC:
++        p->regs[reg / 4] &= ~value;
++        break;
++    case RXD:
++        break;
++    case TXD:
++        p->regs[reg / 4] = value & 0xff;
++        s->txd_full = true;
++        twi_continue(s);
++        break;
++    default:
++        p->regs[reg / 4] = value;
++        break;
++    }
++}
++
++static void twi_reset_hold(Object *obj, ResetType type)
++{
++    NRF52TWIState *s = NRF52_TWI(obj);
++
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    i2c_end_transfer(s->bus);
++    timer_del(&s->timer);
++    s->pending = TWI_IDLE;
++    s->receiving = false;
++    s->suspended = false;
++    s->stopping = false;
++    s->txd_full = false;
++}
++
++static void twi_init(Object *obj)
++{
++    NRF52TWIState *s = NRF52_TWI(obj);
++
++    s->bus = i2c_init_bus(DEVICE(obj), "i2c");
++    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, twi_expire, s);
++}
++
++static void twi_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 TWI";
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       twi_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->shorts = twi_shorts;
++    k->task = twi_task;
++    k->write = twi_write;
++}
++
++static const TypeInfo nrf52_twi_types[] = {
++    {
++        .name = TYPE_NRF52_TWI,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52TWIState),
++        .instance_init = twi_init,
++        .class_init = twi_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_twi_types)
+-- 
+2.54.0 (Apple Git-157)
+

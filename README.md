@@ -52,6 +52,7 @@ system update, or hand the whole unit to an agent, without a thermostat on the b
 | 3rd gen (Display-3.4) | [`-M diamond3`](docs/qemu.md) | i.MX6SoloX | full boot |
 | 2nd gen (Display-2.x) | [`-M j49`](docs/qemu-j49.md) | TI AM3703 | full boot |
 | 1st gen (Diamond-1.9/1.10) | [`-M diamond`](docs/qemu-diamond.md) | TI AM3703 | full boot |
+| Temperature Sensor (KR1) | [`-M kr1`](docs/qemu-kr1.md) | nRF52832 | full boot, in radio range of a diamond3 or onyx |
 
 - **Modelled:** display, ring, button, piezo, backplate, Wi-Fi, Thread radio.
 - **USB to the host:** diamond3 only, attached automatically on supported Linux hosts and
@@ -259,6 +260,7 @@ args = ["/path/to/qemu/ui/mcp_server.py"]
 | [docs/qemu.md](docs/qemu.md) | the diamond3: web page, MCP, Wi-Fi and network, pre-boot, GPU, hardware model, debugging |
 | [docs/qemu-j49.md](docs/qemu-j49.md) | the j49: the same, for the 2nd gen |
 | [docs/qemu-diamond.md](docs/qemu-diamond.md) | the diamond: what differs from the j49 |
+| [docs/qemu-kr1.md](docs/qemu-kr1.md) | the Temperature Sensor: flash dump, BLE beacons, hardware model |
 | [docs/qemu-onyx.md](docs/qemu-onyx.md) | the Thermostat E: NAND, boot, mask-ROM USB SDP |
 | [docs/nand-image.md](docs/nand-image.md) | image formats and partition layout |
 | [docs/usb-host-bridge-protocol.md](docs/usb-host-bridge-protocol.md) | the diamond3's USB on Linux and over USB/IP |

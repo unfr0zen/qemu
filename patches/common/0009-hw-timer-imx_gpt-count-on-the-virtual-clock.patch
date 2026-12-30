@@ -1,7 +1,7 @@
-From 146360f21c17ecd65b983f8782cfeecaa5ed5fe5 Mon Sep 17 00:00:00 2001
+From 059270bd0009e95c5d3f7bb144c18b8f1a107c99 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 09/21] hw/timer: imx_gpt: count on the virtual clock
+Subject: [PATCH 09/23] hw/timer: imx_gpt: count on the virtual clock
 
 Derive the counter from QEMU_CLOCK_VIRTUAL instead of a ptimer so it
 stays consistent with icount, and the RT1061's 24 MHz prescaler.

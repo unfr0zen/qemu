@@ -1,0 +1,346 @@
+From 1e973caa3af0e68d061df8634fab5265e0399d5a Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 08/13] hw/gpio: nRF52 GPIO and GPIOTE
+
+Port 0 and the GPIOTE channels that drive its pins from tasks.
+---
+ MAINTAINERS          |   1 +
+ hw/gpio/meson.build  |   1 +
+ hw/gpio/nrf52_gpio.c | 288 +++++++++++++++++++++++++++++++++++++++++++
+ hw/gpio/trace-events |   3 +
+ 4 files changed, 293 insertions(+)
+ create mode 100644 hw/gpio/nrf52_gpio.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 4867bee..68d252c 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1293,6 +1293,7 @@ F: docs/system/arm/nrf.rst
+ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
++F: hw/gpio/nrf52_gpio.c
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
+ F: hw/misc/nrf52_radio.c
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index c9ddefa..70a0d7c 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -9,6 +9,7 @@ system_ss.add(when: 'CONFIG_ZAURUS_SCOOP', if_true: files('zaurus.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_gpio.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_gpio.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_gpio.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_gpio.c'))
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_gpio.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
+     'bcm2835_gpio.c',
+diff --git a/hw/gpio/nrf52_gpio.c b/hw/gpio/nrf52_gpio.c
+new file mode 100644
+index 0000000..3e59dba
+--- /dev/null
++++ b/hw/gpio/nrf52_gpio.c
+@@ -0,0 +1,288 @@
++/*
++ * nRF52 GPIO port and GPIOTE
++ *
++ * Nothing drives the port's inputs: a pin reads its own output, or its pull
++ * resistor. GPIOTE channels in task mode take over their pin's output; event
++ * mode, and with it the PORT event, needs inputs and is not modelled.
++ *
++ * Reference: nRF52832 Product Specification, "GPIO - General purpose
++ * input/output" and "GPIOTE - GPIO tasks and events"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "hw/misc/nrf52_periph.h"
++#include "trace.h"
++
++#define GPIO_OUT        0x504
++#define GPIO_OUTSET     0x508
++#define GPIO_OUTCLR     0x50c
++#define GPIO_IN         0x510
++#define GPIO_DIR        0x514
++#define GPIO_DIRSET     0x518
++#define GPIO_DIRCLR     0x51c
++#define GPIO_LATCH      0x520
++#define GPIO_DETECTMODE 0x524
++#define GPIO_PIN_CNF    0x700
++#define NUM_PINS        32
++
++#define PIN_CNF_RESET   2 /* input buffer disconnected */
++#define PIN_PULLUP      3
++
++#define TASK_OUT        0
++#define TASK_SET        12
++#define TASK_CLR        24
++#define CONFIG          0x510
++#define NUM_CHANNELS    8
++#define MODE_TASK       3
++
++#define TYPE_NRF52_GPIO "nrf52-gpio"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52GPIOState, NRF52_GPIO)
++
++struct NRF52GPIOState {
++    NRF52PeriphState parent_obj; /* GPIOTE */
++
++    MemoryRegion port;
++    uint32_t out;
++    uint32_t dir;
++    uint32_t detectmode;
++    uint32_t pin_cnf[NUM_PINS];
++    /* Pins that GPIOTE drives, and their level */
++    uint32_t te_pins;
++    uint32_t te_out;
++    uint32_t level;
++};
++
++static void gpio_update(NRF52GPIOState *s)
++{
++    uint32_t driven = s->dir | s->te_pins;
++    uint32_t level = (s->out & ~s->te_pins) | (s->te_out & s->te_pins);
++    uint32_t changed;
++
++    for (unsigned int i = 0; i < NUM_PINS; i++) {
++        if (!extract32(driven, i, 1)) {
++            level = deposit32(level, i, 1,
++                              extract32(s->pin_cnf[i], 2, 2) == PIN_PULLUP);
++        }
++    }
++    changed = level ^ s->level;
++    s->level = level;
++    while (changed) {
++        unsigned int pin = ctz32(changed);
++
++        changed &= changed - 1;
++        trace_nrf52_gpio_pin(pin, extract32(level, pin, 1));
++    }
++}
++
++static void gpio_set_dir(NRF52GPIOState *s, uint32_t dir)
++{
++    s->dir = dir;
++    /* DIR and PIN_CNF[n].DIR are the same bit */
++    for (unsigned int i = 0; i < NUM_PINS; i++) {
++        s->pin_cnf[i] = deposit32(s->pin_cnf[i], 0, 1, extract32(dir, i, 1));
++    }
++}
++
++static uint32_t gpio_in(NRF52GPIOState *s)
++{
++    uint32_t in = 0;
++
++    for (unsigned int i = 0; i < NUM_PINS; i++) {
++        /* A disconnected input buffer reads 0 */
++        if (!extract32(s->pin_cnf[i], 1, 1)) {
++            in |= s->level & BIT(i);
++        }
++    }
++    return in;
++}
++
++static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    NRF52GPIOState *s = opaque;
++
++    switch (offset) {
++    case GPIO_OUT:
++    case GPIO_OUTSET:
++    case GPIO_OUTCLR:
++        return s->out;
++    case GPIO_IN:
++        return gpio_in(s);
++    case GPIO_DIR:
++    case GPIO_DIRSET:
++    case GPIO_DIRCLR:
++        return s->dir;
++    case GPIO_LATCH:
++        return 0;
++    case GPIO_DETECTMODE:
++        return s->detectmode;
++    case GPIO_PIN_CNF ... GPIO_PIN_CNF + NUM_PINS * 4 - 1:
++        return s->pin_cnf[(offset - GPIO_PIN_CNF) / 4];
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-gpio: read 0x%03" HWADDR_PRIx
++                      "\n", offset);
++        return 0;
++    }
++}
++
++static void gpio_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned int size)
++{
++    NRF52GPIOState *s = opaque;
++    unsigned int pin;
++
++    switch (offset) {
++    case GPIO_OUT:
++        s->out = value;
++        break;
++    case GPIO_OUTSET:
++        s->out |= value;
++        break;
++    case GPIO_OUTCLR:
++        s->out &= ~value;
++        break;
++    case GPIO_DIR:
++        gpio_set_dir(s, value);
++        break;
++    case GPIO_DIRSET:
++        gpio_set_dir(s, s->dir | value);
++        break;
++    case GPIO_DIRCLR:
++        gpio_set_dir(s, s->dir & ~value);
++        break;
++    case GPIO_LATCH:
++        break;
++    case GPIO_DETECTMODE:
++        s->detectmode = value & 1;
++        break;
++    case GPIO_PIN_CNF ... GPIO_PIN_CNF + NUM_PINS * 4 - 1:
++        pin = (offset - GPIO_PIN_CNF) / 4;
++        s->pin_cnf[pin] = value;
++        s->dir = deposit32(s->dir, pin, 1, value & 1);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-gpio: write 0x%03" HWADDR_PRIx
++                      "\n", offset);
++        break;
++    }
++    gpio_update(s);
++}
++
++static const MemoryRegionOps gpio_ops = {
++    .read = gpio_read,
++    .write = gpio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void gpiote_task(NRF52PeriphState *p, unsigned int task)
++{
++    NRF52GPIOState *s = NRF52_GPIO(p);
++    unsigned int n = task % 12;
++    uint32_t config, pin;
++
++    if (n >= NUM_CHANNELS || task >= TASK_CLR + NUM_CHANNELS) {
++        return;
++    }
++    config = p->regs[CONFIG / 4 + n];
++    if ((config & 3) != MODE_TASK) {
++        return;
++    }
++    pin = BIT(extract32(config, 8, 5));
++    if (task >= TASK_CLR) {
++        s->te_out &= ~pin;
++    } else if (task >= TASK_SET) {
++        s->te_out |= pin;
++    } else {
++        switch (extract32(config, 16, 2)) { /* POLARITY */
++        case 1:
++            s->te_out |= pin;
++            break;
++        case 2:
++            s->te_out &= ~pin;
++            break;
++        case 3:
++            s->te_out ^= pin;
++            break;
++        }
++    }
++    gpio_update(s);
++}
++
++static void gpiote_write(NRF52PeriphState *p, hwaddr reg, uint32_t value)
++{
++    NRF52GPIOState *s = NRF52_GPIO(p);
++    uint32_t pin = BIT(extract32(value, 8, 5));
++
++    if (reg >= CONFIG && reg < CONFIG + NUM_CHANNELS * 4) {
++        if ((value & 3) == MODE_TASK && !(s->te_pins & pin)) {
++            s->te_out = extract32(value, 20, 1) ? s->te_out | pin :
++                                                  s->te_out & ~pin;
++        }
++        p->regs[reg / 4] = value;
++        s->te_pins = 0;
++        for (unsigned int i = 0; i < NUM_CHANNELS; i++) {
++            value = p->regs[CONFIG / 4 + i];
++            if ((value & 3) == MODE_TASK) {
++                s->te_pins |= BIT(extract32(value, 8, 5));
++            } else if ((value & 3) == 1) {
++                qemu_log_mask(LOG_UNIMP, "nrf52-gpio: GPIOTE event mode\n");
++            }
++        }
++        gpio_update(s);
++        return;
++    }
++    p->regs[reg / 4] = value;
++}
++
++static void gpio_reset_hold(Object *obj, ResetType type)
++{
++    NRF52GPIOState *s = NRF52_GPIO(obj);
++
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    s->out = 0;
++    s->dir = 0;
++    s->detectmode = 0;
++    s->te_pins = 0;
++    s->te_out = 0;
++    s->level = 0;
++    for (unsigned int i = 0; i < NUM_PINS; i++) {
++        s->pin_cnf[i] = PIN_CNF_RESET;
++    }
++}
++
++static void gpio_init(Object *obj)
++{
++    NRF52GPIOState *s = NRF52_GPIO(obj);
++
++    memory_region_init_io(&s->port, obj, &gpio_ops, s, "nrf52.p0",
++                          NRF52_PERIPH_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->port);
++}
++
++static void gpio_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 GPIO port and GPIOTE";
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       gpio_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->task = gpiote_task;
++    k->write = gpiote_write;
++}
++
++static const TypeInfo nrf52_gpio_types[] = {
++    {
++        .name = TYPE_NRF52_GPIO,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52GPIOState),
++        .instance_init = gpio_init,
++        .class_init = gpio_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_gpio_types)
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index cea896b..23aa24a 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -46,3 +46,6 @@ stm32l4x5_gpio_read(char *gpio, uint64_t addr) "GPIO%s addr: 0x%" PRIx64 " "
+ stm32l4x5_gpio_write(char *gpio, uint64_t addr, uint64_t data) "GPIO%s addr: 0x%" PRIx64 " val: 0x%" PRIx64 ""
+ stm32l4x5_gpio_update_idr(char *gpio, uint32_t old_idr, uint32_t new_idr) "GPIO%s from: 0x%x to: 0x%x"
+ stm32l4x5_gpio_pins(char *gpio, uint16_t disconnected, uint16_t high) "GPIO%s disconnected pins: 0x%x levels: 0x%x"
++
++# nrf52_gpio.c
++nrf52_gpio_pin(unsigned pin, unsigned level) "P0.%02u %u"
+-- 
+2.54.0 (Apple Git-157)
+

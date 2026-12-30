@@ -1,7 +1,7 @@
-From c1be4c12fc4e82b8d50644e8762c2c7ca0e19952 Mon Sep 17 00:00:00 2001
+From af4c8e1d0038f08dc49703c0205aa756372ca444 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 18:12:33 -0500
-Subject: [PATCH 6/8] hw/misc: i.MX6UL CAAM for the boot ROM
+Subject: [PATCH 6/9] hw/misc: i.MX6UL CAAM for the boot ROM
 
 Job ring 0, SHA-1 and SHA-256 descriptors, the RNG with its deterministic
 test mode and secure memory allocation: what HABv4 in the boot ROM needs
@@ -722,7 +722,7 @@ index 0000000..46b2571
 +}
 +type_init(caam_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 26671f0..b634843 100644
+index 39ae173..a13dc81 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -71,6 +71,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(

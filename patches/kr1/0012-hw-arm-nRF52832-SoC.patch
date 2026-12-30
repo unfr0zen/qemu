@@ -1,0 +1,388 @@
+From 7b98e420097fbd843c7e6a61e07a131879696ee4 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:29 -0500
+Subject: [PATCH 12/13] hw/arm: nRF52832 SoC
+
+A Cortex-M4 with 512 KiB of flash, 64 KiB of RAM and the nRF52
+peripherals. The UART is the nRF51 one.
+---
+ MAINTAINERS                   |   2 +
+ hw/arm/Kconfig                |   6 +
+ hw/arm/meson.build            |   1 +
+ hw/arm/nrf52832_soc.c         | 265 ++++++++++++++++++++++++++++++++++
+ hw/char/meson.build           |   1 +
+ include/hw/arm/nrf52832_soc.h |  29 ++++
+ 6 files changed, 304 insertions(+)
+ create mode 100644 hw/arm/nrf52832_soc.c
+ create mode 100644 include/hw/arm/nrf52832_soc.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index c8571b5..fd83b3c 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1294,6 +1294,7 @@ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/adc/nrf52_saadc.c
++F: hw/arm/nrf52832_soc.c
+ F: hw/gpio/nrf52_gpio.c
+ F: hw/i2c/nrf52_twi.c
+ F: hw/misc/nrf52_clock.c
+@@ -1304,6 +1305,7 @@ F: hw/nvram/nrf52_nvm.c
+ F: hw/sensor/tmp112.c
+ F: hw/timer/nrf52_timer.c
+ F: hw/watchdog/nrf52_wdt.c
++F: include/hw/arm/nrf52832_soc.h
+ F: include/hw/misc/nrf52_clock.h
+ F: include/hw/misc/nrf52_periph.h
+ F: include/hw/nvram/nrf52_nvm.h
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 2274991..1dd4079 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -700,6 +700,12 @@ config NRF51_SOC
+     select ARM_V7M
+     select UNIMP
+ 
++config NRF52832_SOC
++    bool
++    select ARM_V7M
++    select I2C
++    select UNIMP
++
+ config EMCRAFT_SF2
+     bool
+     default y
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 76ba3d0..858c0f8 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -44,6 +44,7 @@ arm_common_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3630.c'))
+ arm_common_ss.add(when: 'CONFIG_J49', if_true: files('j49.c', 'j49_board.c'))
+ arm_common_ss.add(when: 'CONFIG_FLINTSTONE', if_true: files('flintstone.c'))
+ arm_common_ss.add(when: 'CONFIG_NEST_BOARD', if_true: files('flintstone_board.c'))
++arm_common_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52832_soc.c'))
+ arm_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed.c',
+   'aspeed_soc_common.c',
+diff --git a/hw/arm/nrf52832_soc.c b/hw/arm/nrf52832_soc.c
+new file mode 100644
+index 0000000..2eac57d
+--- /dev/null
++++ b/hw/arm/nrf52832_soc.c
+@@ -0,0 +1,265 @@
++/*
++ * Nordic Semiconductor nRF52832 SoC
++ *
++ * Reference: nRF52832 Product Specification, "Memory" and "Instantiation"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/units.h"
++#include "hw/arm/armv7m.h"
++#include "hw/arm/nrf52832_soc.h"
++#include "hw/char/nrf51_uart.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/nrf52_clock.h"
++#include "hw/misc/unimp.h"
++#include "system/address-spaces.h"
++
++#define FICR_BASE       0x10000000
++#define UICR_BASE       0x10001000
++#define RAM_BASE        0x20000000
++#define RAM_SIZE        (64 * KiB)
++#define CODE_RAM_BASE   0x00800000
++#define P0_BASE         0x50000000
++#define PART_ID_BASE    0xf0000000
++
++#define PERIPH_ADDR(id) (NRF52_PERIPH_BASE + (id) * NRF52_PERIPH_SIZE)
++#define UART_ID         2
++#define NVMC_ID         30
++#define PPI_ID          31
++#define NUM_IRQS        39
++#define CPU_HZ          64000000
++
++/* Peripherals with the common register interface; the ID is also the IRQ */
++static const struct {
++    const char *type;
++    uint8_t id;
++} nrf52832_periphs[] = {
++    { TYPE_NRF52_CLOCK, 0 },
++    { "nrf52-radio", 1 },
++    { "nrf52-twi", 3 },
++    { "nrf52-twi", 4 },
++    { "nrf52-gpio", 6 },
++    { "nrf52-saadc", 7 },
++    { "nrf52-timer", 8 },
++    { "nrf52-timer", 9 },
++    { "nrf52-timer", 10 },
++    { "nrf52-rtc", 11 },
++    { "nrf52-temp", 12 },
++    { "nrf52-rng", 13 },
++    { "nrf52-ecb", 14 },
++    { "nrf52-wdt", 16 },
++    { "nrf52-rtc", 17 },
++    { "nrf52-egu", 20 },
++    { "nrf52-egu", 21 },
++    { "nrf52-egu", 22 },
++    { "nrf52-egu", 23 },
++    { "nrf52-egu", 24 },
++    { "nrf52-egu", 25 },
++    { "nrf52-timer", 26 },
++    { "nrf52-timer", 27 },
++    { "nrf52-rtc", 36 },
++};
++
++struct NRF52832State {
++    SysBusDevice parent_obj;
++
++    ARMv7MState armv7m;
++    NRF52NVMState *nvm;
++    NRF52PPIState *ppi;
++    NRF51UARTState uart;
++    NRF52PeriphState *periph[NRF52_NUM_PERIPHS];
++    MemoryRegion ram;
++    MemoryRegion code_ram;
++    MemoryRegion part_id;
++    Clock *sysclk;
++};
++
++NRF52NVMState *nrf52832_nvm(NRF52832State *s)
++{
++    return s->nvm;
++}
++
++DeviceState *nrf52832_radio(NRF52832State *s)
++{
++    return DEVICE(s->periph[1]);
++}
++
++DeviceState *nrf52832_saadc(NRF52832State *s)
++{
++    return DEVICE(s->periph[7]);
++}
++
++I2CBus *nrf52832_i2c(NRF52832State *s, unsigned int n)
++{
++    assert(n < 2);
++    return I2C_BUS(qdev_get_child_bus(DEVICE(s->periph[3 + n]), "i2c"));
++}
++
++/* The part number and revision that Nordic's start-up code looks at */
++static uint64_t part_id_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    switch (offset) {
++    case 0xfe0: /* nRF52832 */
++        return 0x06;
++    case 0xfe8: /* revision 2 */
++        return 0x50;
++    default:
++        return 0;
++    }
++}
++
++static void part_id_write(void *opaque, hwaddr offset, uint64_t value,
++                          unsigned int size)
++{
++}
++
++static const MemoryRegionOps part_id_ops = {
++    .read = part_id_read,
++    .write = part_id_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void nrf52832_sysresetreq(void *opaque, int n, int level)
++{
++    NRF52832State *s = opaque;
++
++    if (level) {
++        nrf52_clock_reset_request(NRF52_CLOCK(s->periph[0]), NRF52_RESET_SREQ);
++    }
++}
++
++static void nrf52832_soc_realize(DeviceState *dev, Error **errp)
++{
++    NRF52832State *s = NRF52832_SOC(dev);
++    MemoryRegion *memory = get_system_memory();
++    SysBusDevice *sbd;
++
++    if (!memory_region_init_ram(&s->ram, OBJECT(s), "nrf52832.ram", RAM_SIZE,
++                                errp)) {
++        return;
++    }
++    memory_region_add_subregion(memory, RAM_BASE, &s->ram);
++    memory_region_init_alias(&s->code_ram, OBJECT(s), "nrf52832.code-ram",
++                             &s->ram, 0, RAM_SIZE);
++    memory_region_add_subregion(memory, CODE_RAM_BASE, &s->code_ram);
++    memory_region_init_io(&s->part_id, OBJECT(s), &part_id_ops, s,
++                          "nrf52832.part-id", 4 * KiB);
++    memory_region_add_subregion(memory, PART_ID_BASE, &s->part_id);
++
++    create_unimplemented_device("nrf52832.apb", NRF52_PERIPH_BASE,
++                                NRF52_NUM_PERIPHS * NRF52_PERIPH_SIZE);
++
++    sbd = SYS_BUS_DEVICE(s->nvm);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, PERIPH_ADDR(NVMC_ID));
++    sysbus_mmio_map(sbd, 1, FICR_BASE);
++    sysbus_mmio_map(sbd, 2, UICR_BASE);
++    sysbus_mmio_map(sbd, 3, 0);
++
++    clock_set_hz(s->sysclk, CPU_HZ);
++    qdev_connect_clock_in(DEVICE(&s->armv7m), "cpuclk", s->sysclk);
++    object_property_set_link(OBJECT(&s->armv7m), "memory", OBJECT(memory),
++                             &error_abort);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), errp)) {
++        return;
++    }
++    qdev_connect_gpio_out_named(DEVICE(&s->armv7m), "SYSRESETREQ", 0,
++                                qdev_get_gpio_in(dev, 0));
++
++    sbd = SYS_BUS_DEVICE(s->ppi);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, PERIPH_ADDR(PPI_ID));
++
++    object_property_set_link(OBJECT(s->periph[16]), "clock",
++                             OBJECT(s->periph[0]), &error_abort);
++    for (unsigned int i = 0; i < ARRAY_SIZE(nrf52832_periphs); i++) {
++        uint8_t id = nrf52832_periphs[i].id;
++
++        sbd = SYS_BUS_DEVICE(s->periph[id]);
++        object_property_set_link(OBJECT(sbd), "ppi", OBJECT(s->ppi),
++                                 &error_abort);
++        if (!sysbus_realize(sbd, errp)) {
++            return;
++        }
++        sysbus_mmio_map(sbd, 0, PERIPH_ADDR(id));
++        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->armv7m), id));
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(s->periph[6]), 1, P0_BASE);
++
++    sbd = SYS_BUS_DEVICE(&s->uart);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, PERIPH_ADDR(UART_ID));
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->armv7m), UART_ID));
++}
++
++static void nrf52832_soc_init(Object *obj)
++{
++    NRF52832State *s = NRF52832_SOC(obj);
++
++    object_initialize_child(obj, "armv7m", &s->armv7m, TYPE_ARMV7M);
++    qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type",
++                         ARM_CPU_TYPE_NAME("cortex-m4"));
++    qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-irq", NUM_IRQS);
++    qdev_prop_set_uint8(DEVICE(&s->armv7m), "num-prio-bits", 3);
++
++    s->nvm = NRF52_NVM(object_new(TYPE_NRF52_NVM));
++    object_property_add_child(obj, "nvm", OBJECT(s->nvm));
++    object_unref(OBJECT(s->nvm));
++    object_property_add_alias(obj, "drive", OBJECT(s->nvm), "drive");
++
++    s->ppi = NRF52_PPI(object_new(TYPE_NRF52_PPI));
++    object_property_add_child(obj, "ppi", OBJECT(s->ppi));
++    object_unref(OBJECT(s->ppi));
++
++    for (unsigned int i = 0; i < ARRAY_SIZE(nrf52832_periphs); i++) {
++        uint8_t id = nrf52832_periphs[i].id;
++        Object *periph = object_new(nrf52832_periphs[i].type);
++        g_autofree char *name = g_strdup_printf("%s%u",
++            nrf52832_periphs[i].type + strlen("nrf52-"), id);
++
++        object_property_add_child(obj, name, periph);
++        object_unref(periph);
++        qdev_prop_set_uint8(DEVICE(periph), "id", id);
++        s->periph[id] = NRF52_PERIPH(periph);
++    }
++    object_initialize_child(obj, "uart", &s->uart, TYPE_NRF51_UART);
++    object_property_add_alias(obj, "serial0", OBJECT(&s->uart), "chardev");
++
++    s->sysclk = qdev_init_clock_in(DEVICE(s), "sysclk", NULL, NULL, 0);
++    qdev_init_gpio_in(DEVICE(s), nrf52832_sysresetreq, 1);
++}
++
++static void nrf52832_soc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "nRF52832 SoC";
++    dc->realize = nrf52832_soc_realize;
++    /* Maps itself into the system memory */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo nrf52832_soc_types[] = {
++    {
++        .name = TYPE_NRF52832_SOC,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(NRF52832State),
++        .instance_init = nrf52832_soc_init,
++        .class_init = nrf52832_soc_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52832_soc_types)
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index 4c47b13..ee03a66 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_IP_OCTAL_232', if_true: files('ipoctal232.c'))
+ system_ss.add(when: 'CONFIG_ISA_BUS', if_true: files('parallel-isa.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugcon.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_uart.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf51_uart.c'))
+ system_ss.add(when: 'CONFIG_PARALLEL', if_true: files('parallel.c'))
+ system_ss.add(when: 'CONFIG_PL011_C', if_true: files('pl011.c'))
+ system_ss.add(when: 'CONFIG_SCLPCONSOLE', if_true: files('sclpconsole.c', 'sclpconsole-lm.c'))
+diff --git a/include/hw/arm/nrf52832_soc.h b/include/hw/arm/nrf52832_soc.h
+new file mode 100644
+index 0000000..547d51b
+--- /dev/null
++++ b/include/hw/arm/nrf52832_soc.h
+@@ -0,0 +1,29 @@
++/*
++ * Nordic Semiconductor nRF52832 SoC
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_NRF52832_SOC_H
++#define HW_ARM_NRF52832_SOC_H
++
++#include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "hw/nvram/nrf52_nvm.h"
++#include "qom/object.h"
++
++/*
++ * Properties:
++ *  "serial0": the UART's character device
++ *  "drive": the 512 KiB flash image
++ */
++#define TYPE_NRF52832_SOC "nrf52832-soc"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52832State, NRF52832_SOC)
++
++/* Children the board wires up before realizing the SoC */
++NRF52NVMState *nrf52832_nvm(NRF52832State *s);
++DeviceState *nrf52832_radio(NRF52832State *s);
++DeviceState *nrf52832_saadc(NRF52832State *s);
++I2CBus *nrf52832_i2c(NRF52832State *s, unsigned int n);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

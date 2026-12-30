@@ -215,7 +215,7 @@ class OnyxLaunchTests(unittest.TestCase):
             self.assertIn('--echo-console', ui_args)
             # UART3 is the backplate's serial, its control port the UI's.
             serials = [args[index + 1] for index, arg in enumerate(args) if arg == '-serial']
-            self.assertEqual(serials, ['chardev:con', 'null', 'chardev:bp'])
+            self.assertEqual(serials, ['chardev:con', 'none', 'chardev:bp'])
             self.assertTrue(any(device.startswith('socket,id=bp,') for device in devices))
             self.assertTrue(ui_args[ui_args.index('--backplate') + 1].startswith('tcp:127.0.0.1:'))
             # The Thread radio's SPI port, its NCP behind a chardev.

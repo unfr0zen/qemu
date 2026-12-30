@@ -1,18 +1,18 @@
-From ece1ee41034618c0af5ceb774b40f837423859dc Mon Sep 17 00:00:00 2001
+From 016a7224f612c8d7b130e4a3fb43b959ac0232ee Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 7/8] hw/arm: fsl-imx6ul: the Onyx's SoC peripherals
+Subject: [PATCH 8/9] hw/arm: fsl-imx6ul: the Onyx's SoC peripherals
 
 The i.MX6UL peripherals the onyx needs: MMDC, GPMI/BCH, LCDIF, IOMUXC,
 ADC1, PWM8, SDMA with ECSPI and UART transfers, and peripheral USB.
 ---
  hw/arm/Kconfig              |   1 +
- hw/arm/fsl-imx6ul.c         | 166 ++++++++++++++++++++++++++++--------
+ hw/arm/fsl-imx6ul.c         | 170 ++++++++++++++++++++++++++++--------
  include/hw/arm/fsl-imx6ul.h |  23 +++++
- 3 files changed, 155 insertions(+), 35 deletions(-)
+ 3 files changed, 158 insertions(+), 36 deletions(-)
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 4e8cc5d..6ae0563 100644
+index b6316a7..6ce5927 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -687,6 +687,7 @@ config ARM_SMMUV3
@@ -24,7 +24,7 @@ index 4e8cc5d..6ae0563 100644
      depends on TCG && ARM
      imply I2C_DEVICES
 diff --git a/hw/arm/fsl-imx6ul.c b/hw/arm/fsl-imx6ul.c
-index 225e179..20ce57f 100644
+index 225e179..d6af105 100644
 --- a/hw/arm/fsl-imx6ul.c
 +++ b/hw/arm/fsl-imx6ul.c
 @@ -48,6 +48,24 @@ static void fsl_imx6ul_init(Object *obj)
@@ -136,7 +136,18 @@ index 225e179..20ce57f 100644
      create_unimplemented_device("iomuxc_gpr", FSL_IMX6UL_IOMUXC_GPR_ADDR,
                                  FSL_IMX6UL_IOMUXC_GPR_SIZE);
  
-@@ -510,10 +549,21 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -418,7 +457,9 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+             FSL_IMX6UL_UART8_IRQ,
+         };
+ 
+-        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
++        if (serial_hd(i)) {
++            qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
++        }
+ 
+         sysbus_realize(SYS_BUS_DEVICE(&s->uart[i]), &error_abort);
+ 
+@@ -510,10 +551,21 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
              FSL_IMX6UL_USB2_IRQ,
          };
  
@@ -162,7 +173,7 @@ index 225e179..20ce57f 100644
                             qdev_get_gpio_in(gic, FSL_IMX6UL_USBn_IRQ[i]));
      }
  
-@@ -573,10 +623,42 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -573,10 +625,42 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      }
  
      /*
@@ -208,7 +219,7 @@ index 225e179..20ce57f 100644
  
      /*
       * SAIs (Audio SSI (Synchronous Serial Interface))
-@@ -594,7 +676,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -594,7 +678,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      }
  
      /*
@@ -217,7 +228,7 @@ index 225e179..20ce57f 100644
       */
      for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
          static const hwaddr FSL_IMX6UL_PWMn_ADDR[FSL_IMX6UL_NUM_PWMS] = {
-@@ -608,9 +690,11 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -608,9 +692,11 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
              FSL_IMX6UL_PWM8_ADDR,
          };
  
@@ -232,7 +243,7 @@ index 225e179..20ce57f 100644
      }
  
      /*
-@@ -633,31 +717,41 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -633,31 +719,41 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
                                      FSL_IMX6UL_CANn_SIZE);
      }
  
@@ -287,7 +298,7 @@ index 225e179..20ce57f 100644
  
      /*
       * CSU
-@@ -682,7 +776,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -682,7 +778,7 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
      /*
       * CAAM memory
       */
@@ -296,7 +307,7 @@ index 225e179..20ce57f 100644
                             FSL_IMX6UL_CAAM_MEM_SIZE, &error_abort);
      memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_CAAM_MEM_ADDR,
                                  &s->caam);
-@@ -707,6 +801,8 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
+@@ -707,6 +803,8 @@ static void fsl_imx6ul_realize(DeviceState *dev, Error **errp)
  }
  
  static const Property fsl_imx6ul_properties[] = {

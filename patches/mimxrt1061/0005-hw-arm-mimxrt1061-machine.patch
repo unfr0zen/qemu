@@ -1,4 +1,4 @@
-From 2d165e66ca2c63450fea2a23d903794634df623b Mon Sep 17 00:00:00 2001
+From 8c6ff467835e5df6c7d2870ae0f888be8cede0b2 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 5/5] hw/arm: mimxrt1061 machine
@@ -16,7 +16,7 @@ FlexPWM2.
  create mode 100644 hw/arm/mimxrt1061.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 9384fdc..dd0f372 100644
+index d237e77..b2cdd51 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
 @@ -902,6 +902,15 @@ S: Orphan
@@ -36,7 +36,7 @@ index 9384fdc..dd0f372 100644
  M: Peter Maydell <peter.maydell@linaro.org>
  R: Jean-Christophe Dubois <jcd@tribudubois.net>
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 2274991..4e8cc5d 100644
+index 2f92603..b6316a7 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -84,6 +84,19 @@ config MAX78000FTHR
@@ -60,7 +60,7 @@ index 2274991..4e8cc5d 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 76ba3d0..200901b 100644
+index 81b3061..6c01f3a 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -6,6 +6,7 @@ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))

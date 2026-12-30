@@ -1,7 +1,7 @@
-From 00d0ea83544932e90003f900fef6630b9f5f3955 Mon Sep 17 00:00:00 2001
+From 96fd6351d5da3fee8827b335760fa1f56f28f9ef Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 18:12:33 -0500
-Subject: [PATCH 5/8] hw/misc: imx6_src: boot straps
+Subject: [PATCH 5/9] hw/misc: imx6_src: boot straps
 
 SBMR1 and SBMR2 latch the boot configuration at reset and are read-only.
 Let the board set them, for a boot ROM to read.

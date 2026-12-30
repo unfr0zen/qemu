@@ -1,7 +1,7 @@
-From 427300a34471d946dbf9dfb5e665ad7719116982 Mon Sep 17 00:00:00 2001
+From b40040e24ae45e360d34f032a830d47d76faeb42 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 15/21] hw/adc: i.MX6 ADC
+Subject: [PATCH 15/23] hw/adc: i.MX6 ADC
 
 The vf610-style ADC of the i.MX6SX and i.MX6UL, with channels a board
 can feed: the magwheel's quadrature pair (120 degrees per detent, in the

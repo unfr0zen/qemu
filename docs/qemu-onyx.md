@@ -136,3 +136,17 @@ state. A Diamond3 source root is not an Onyx Linux image.
 The emulated UID is `51454d5500000001`. Thermal trim and a sensor sample
 are synthetic. A watchdog reset reboots the unit (the kernel reboots
 through it, a system update included); the short pre-boot boot ignores it.
+
+## Bluetooth
+
+The Bluetooth half of the BCM43341 is an HCI controller on UART2, powered by
+GPIO2_IO1 (patch `onyx/0007`). The stock `hciattach` loads Broadcom's patch
+into it, and BlueZ and nlclient use it as `hci0`. It scans for LE
+advertisements on the network `-M onyx,ble-netdev=ID` names, with the
+vendor's service data filter (HCI `0xfd57`) and long scan intervals
+(`0xfd5a`). `./run.sh --onyx --kr1 FILE` puts a
+[Nest Temperature Sensor](qemu-kr1.md) there.
+
+Advertising is accepted but not sent, and pages, inquiries and connections
+find nobody. A `-serial` argument for UART2 other than `none` replaces the
+controller.

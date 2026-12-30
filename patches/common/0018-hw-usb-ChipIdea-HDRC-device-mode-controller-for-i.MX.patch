@@ -1,7 +1,7 @@
-From 1bed3be1215e54be2f8d79a812df0ff0eaf2d735 Mon Sep 17 00:00:00 2001
+From 2baa056eb126aeadd2317c73bc8bac43abbf992a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 18/21] hw/usb: ChipIdea HDRC device-mode controller for i.MX6
+Subject: [PATCH 18/23] hw/usb: ChipIdea HDRC device-mode controller for i.MX6
 
 The ChipIdea HDRC in device mode with eight endpoint pairs, bridged to a
 host-side socket: ep0 control sequencing, packet boundaries, VBUS edges

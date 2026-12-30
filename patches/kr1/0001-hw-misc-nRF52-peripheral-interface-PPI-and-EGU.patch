@@ -1,0 +1,565 @@
+From 0bdee4fb4dc133fbe98102722bd62a88209c1162 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:27 -0500
+Subject: [PATCH 01/13] hw/misc: nRF52 peripheral interface, PPI and EGU
+
+nRF52 peripherals share a register layout: tasks that software or
+hardware triggers, events that raise the interrupt, and shortcuts from
+one to the other. Model it as an abstract device for the peripherals to
+build on, with the PPI, which connects any event to any task, and the
+EGU, which has nothing but tasks and events.
+---
+ MAINTAINERS                    |   6 +
+ hw/misc/meson.build            |   1 +
+ hw/misc/nrf52_periph.c         | 416 +++++++++++++++++++++++++++++++++
+ hw/misc/trace-events           |   4 +
+ include/hw/misc/nrf52_periph.h |  73 ++++++
+ 5 files changed, 500 insertions(+)
+ create mode 100644 hw/misc/nrf52_periph.c
+ create mode 100644 include/hw/misc/nrf52_periph.h
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 9384fdc..6eb2198 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1290,6 +1290,12 @@ F: tests/qtest/microbit-test.c
+ F: tests/functional/arm/test_microbit.py
+ F: docs/system/arm/nrf.rst
+ 
++Nest Temperature Sensor / nRF52832
++L: qemu-arm@nongnu.org
++S: Orphan
++F: hw/misc/nrf52_periph.c
++F: include/hw/misc/nrf52_periph.h
++
+ ARM PL011 Rust device
+ M: Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
+ S: Maintained
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 3942478..5011535 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -152,6 +152,7 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+ 
+ system_ss.add(when: 'CONFIG_MSF2', if_true: files('msf2-sysreg.c'))
+ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_rng.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_periph.c'))
+ 
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
+ 
+diff --git a/hw/misc/nrf52_periph.c b/hw/misc/nrf52_periph.c
+new file mode 100644
+index 0000000..17d929c
+--- /dev/null
++++ b/hw/misc/nrf52_periph.c
+@@ -0,0 +1,416 @@
++/*
++ * nRF52 peripheral interface: tasks, events, shortcuts, interrupts and PPI
++ *
++ * Every nRF52 peripheral has the same register layout. Writing 1 to a task
++ * register starts an action. An event register is set when something
++ * happened; it can raise the peripheral's interrupt, trigger one of its own
++ * tasks through SHORTS, and trigger any peripheral's task through a channel
++ * of the programmable peripheral interconnect (PPI).
++ *
++ * Reference: nRF52832 Product Specification, "Peripheral interface" and
++ * "PPI - Programmable peripheral interconnect"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/nrf52_periph.h"
++#include "trace.h"
++
++#define PPI_CHEN        0x500
++#define PPI_CHENSET     0x504
++#define PPI_CHENCLR     0x508
++#define PPI_CH          0x510
++#define PPI_CHG         0x800
++#define PPI_FORK        0x910
++#define PPI_CHANNELS    32
++#define PPI_FIXED       20
++#define PPI_GROUPS      6
++#define PPI_ID          31
++
++struct NRF52PPIState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    NRF52PeriphState *periph[NRF52_NUM_PERIPHS];
++    uint32_t chen;
++    uint32_t eep[PPI_CHANNELS];
++    uint32_t tep[PPI_CHANNELS];
++    uint32_t fork[PPI_CHANNELS];
++    uint32_t chg[PPI_GROUPS];
++};
++
++/* Channels 20 to 31 are wired in hardware */
++static const struct {
++    uint32_t eep;
++    uint32_t tep;
++} ppi_fixed[PPI_CHANNELS - PPI_FIXED] = {
++    { 0x40008140, 0x40001000 }, /* TIMER0 COMPARE[0] -> RADIO TXEN */
++    { 0x40008140, 0x40001004 }, /* TIMER0 COMPARE[0] -> RADIO RXEN */
++    { 0x40008144, 0x40001010 }, /* TIMER0 COMPARE[1] -> RADIO DISABLE */
++    { 0x40001128, 0x4000f000 }, /* RADIO BCMATCH -> AAR START */
++    { 0x40001100, 0x4000f000 }, /* RADIO READY -> CCM KSGEN */
++    { 0x40001104, 0x4000f004 }, /* RADIO ADDRESS -> CCM CRYPT */
++    { 0x40001104, 0x40008044 }, /* RADIO ADDRESS -> TIMER0 CAPTURE[1] */
++    { 0x4000110c, 0x40008048 }, /* RADIO END -> TIMER0 CAPTURE[2] */
++    { 0x4000b140, 0x40001000 }, /* RTC0 COMPARE[0] -> RADIO TXEN */
++    { 0x4000b140, 0x40001004 }, /* RTC0 COMPARE[0] -> RADIO RXEN */
++    { 0x4000b140, 0x4000800c }, /* RTC0 COMPARE[0] -> TIMER0 CLEAR */
++    { 0x4000b140, 0x40008000 }, /* RTC0 COMPARE[0] -> TIMER0 START */
++};
++
++static void nrf52_periph_task(NRF52PeriphState *s, unsigned int task)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_GET_CLASS(s);
++
++    trace_nrf52_task(object_get_typename(OBJECT(s)), s->id, task * 4);
++    if (k->task) {
++        k->task(s, task);
++    } else {
++        qemu_log_mask(LOG_UNIMP, "%s: task 0x%03x\n",
++                      object_get_typename(OBJECT(s)), task * 4);
++    }
++}
++
++/* The TASKS_CHG[n].EN and .DIS registers */
++static void nrf52_ppi_group_task(NRF52PPIState *ppi, unsigned int task)
++{
++    if (task / 2 >= PPI_GROUPS) {
++        return;
++    }
++    if (task & 1) {
++        ppi->chen &= ~ppi->chg[task / 2];
++    } else {
++        ppi->chen |= ppi->chg[task / 2];
++    }
++}
++
++static void nrf52_ppi_trigger(NRF52PPIState *ppi, uint32_t tep)
++{
++    unsigned int id = extract32(tep, 12, 6);
++    unsigned int task = extract32(tep, 2, 6);
++
++    if (!tep) {
++        return;
++    }
++    if (id == PPI_ID) {
++        nrf52_ppi_group_task(ppi, task);
++    } else if (ppi->periph[id]) {
++        nrf52_periph_task(ppi->periph[id], task);
++    } else {
++        qemu_log_mask(LOG_UNIMP, "nrf52-ppi: task 0x%08x\n", tep);
++    }
++}
++
++static void nrf52_ppi_publish(NRF52PPIState *ppi, uint32_t eep)
++{
++    /* A task run here can change the channels that later events see */
++    uint32_t chen = ppi->chen;
++
++    for (unsigned int i = 0; i < PPI_CHANNELS; i++) {
++        if (extract32(chen, i, 1) && ppi->eep[i] == eep) {
++            nrf52_ppi_trigger(ppi, ppi->tep[i]);
++            nrf52_ppi_trigger(ppi, ppi->fork[i]);
++        }
++    }
++}
++
++static uint64_t nrf52_ppi_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    NRF52PPIState *ppi = opaque;
++    unsigned int n;
++
++    switch (offset) {
++    case PPI_CHEN:
++    case PPI_CHENSET:
++    case PPI_CHENCLR:
++        return ppi->chen;
++    case PPI_CH ... PPI_CH + PPI_FIXED * 8 - 1:
++        n = (offset - PPI_CH) / 8;
++        return offset & 4 ? ppi->tep[n] : ppi->eep[n];
++    case PPI_CHG ... PPI_CHG + PPI_GROUPS * 4 - 1:
++        return ppi->chg[(offset - PPI_CHG) / 4];
++    case PPI_FORK ... PPI_FORK + PPI_CHANNELS * 4 - 1:
++        return ppi->fork[(offset - PPI_FORK) / 4];
++    default:
++        return 0;
++    }
++}
++
++static void nrf52_ppi_write(void *opaque, hwaddr offset, uint64_t value,
++                            unsigned int size)
++{
++    NRF52PPIState *ppi = opaque;
++    unsigned int n;
++
++    switch (offset) {
++    case 0 ... PPI_GROUPS * 8 - 1:
++        if (value & 1) {
++            nrf52_ppi_group_task(ppi, offset / 4);
++        }
++        break;
++    case PPI_CHEN:
++        ppi->chen = value;
++        break;
++    case PPI_CHENSET:
++        ppi->chen |= value;
++        break;
++    case PPI_CHENCLR:
++        ppi->chen &= ~value;
++        break;
++    case PPI_CH ... PPI_CH + PPI_FIXED * 8 - 1:
++        n = (offset - PPI_CH) / 8;
++        if (offset & 4) {
++            ppi->tep[n] = value;
++        } else {
++            ppi->eep[n] = value;
++        }
++        break;
++    case PPI_CHG ... PPI_CHG + PPI_GROUPS * 4 - 1:
++        ppi->chg[(offset - PPI_CHG) / 4] = value;
++        break;
++    case PPI_FORK ... PPI_FORK + PPI_CHANNELS * 4 - 1:
++        ppi->fork[(offset - PPI_FORK) / 4] = value;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-ppi: write 0x%03" HWADDR_PRIx
++                      "\n", offset);
++        break;
++    }
++}
++
++static const MemoryRegionOps nrf52_ppi_ops = {
++    .read = nrf52_ppi_read,
++    .write = nrf52_ppi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void nrf52_ppi_reset(DeviceState *dev)
++{
++    NRF52PPIState *ppi = NRF52_PPI(dev);
++
++    ppi->chen = 0;
++    memset(ppi->eep, 0, sizeof(ppi->eep));
++    memset(ppi->tep, 0, sizeof(ppi->tep));
++    memset(ppi->fork, 0, sizeof(ppi->fork));
++    memset(ppi->chg, 0, sizeof(ppi->chg));
++    for (unsigned int i = PPI_FIXED; i < PPI_CHANNELS; i++) {
++        ppi->eep[i] = ppi_fixed[i - PPI_FIXED].eep;
++        ppi->tep[i] = ppi_fixed[i - PPI_FIXED].tep;
++    }
++}
++
++static void nrf52_ppi_init(Object *obj)
++{
++    NRF52PPIState *ppi = NRF52_PPI(obj);
++
++    memory_region_init_io(&ppi->mmio, obj, &nrf52_ppi_ops, ppi, TYPE_NRF52_PPI,
++                          NRF52_PERIPH_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &ppi->mmio);
++}
++
++static void nrf52_ppi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "nRF52 programmable peripheral interconnect";
++    device_class_set_legacy_reset(dc, nrf52_ppi_reset);
++}
++
++static void nrf52_periph_update_irq(NRF52PeriphState *s)
++{
++    qemu_set_irq(s->irq, (s->events & s->inten) != 0);
++}
++
++void nrf52_event(NRF52PeriphState *s, unsigned int event)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_GET_CLASS(s);
++    uint32_t shorts = s->regs[NRF52_SHORTS / 4];
++
++    trace_nrf52_event(object_get_typename(OBJECT(s)), s->id,
++                      NRF52_EVENTS + event * 4);
++    s->events |= BIT(event);
++    nrf52_periph_update_irq(s);
++
++    for (const NRF52Short *sh = k->shorts; sh && sh->mask; sh++) {
++        if (sh->event == event && (shorts & sh->mask)) {
++            nrf52_periph_task(s, sh->task);
++        }
++    }
++    if (extract32(s->routed, event, 1)) {
++        nrf52_ppi_publish(s->ppi, NRF52_PERIPH_BASE +
++                          s->id * NRF52_PERIPH_SIZE + NRF52_EVENTS +
++                          event * 4);
++    }
++}
++
++static uint64_t nrf52_periph_read(void *opaque, hwaddr offset,
++                                  unsigned int size)
++{
++    NRF52PeriphState *s = opaque;
++    NRF52PeriphClass *k = NRF52_PERIPH_GET_CLASS(s);
++
++    switch (offset) {
++    case 0 ... NRF52_EVENTS - 1:
++        return 0;
++    case NRF52_EVENTS ... NRF52_EVENTS + 0x7f:
++        return extract32(s->events, (offset - NRF52_EVENTS) / 4, 1);
++    case NRF52_INTEN:
++    case NRF52_INTENSET:
++    case NRF52_INTENCLR:
++        return s->inten;
++    default:
++        return k->read ? k->read(s, offset) : s->regs[offset / 4];
++    }
++}
++
++static void nrf52_periph_set_inten(NRF52PeriphState *s, uint32_t value)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_GET_CLASS(s);
++
++    if (k->set_inten) {
++        k->set_inten(s, value);
++    } else {
++        s->inten = value;
++    }
++}
++
++static void nrf52_periph_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned int size)
++{
++    NRF52PeriphState *s = opaque;
++    NRF52PeriphClass *k = NRF52_PERIPH_GET_CLASS(s);
++
++    switch (offset) {
++    case 0 ... NRF52_EVENTS - 1:
++        if (value & 1) {
++            nrf52_periph_task(s, offset / 4);
++        }
++        break;
++    case NRF52_EVENTS ... NRF52_EVENTS + 0x7f:
++        s->events = deposit32(s->events, (offset - NRF52_EVENTS) / 4, 1,
++                              value & 1);
++        break;
++    case NRF52_INTEN:
++        nrf52_periph_set_inten(s, value);
++        break;
++    case NRF52_INTENSET:
++        nrf52_periph_set_inten(s, s->inten | value);
++        break;
++    case NRF52_INTENCLR:
++        nrf52_periph_set_inten(s, s->inten & ~value);
++        break;
++    default:
++        if (k->write) {
++            k->write(s, offset, value);
++        } else {
++            s->regs[offset / 4] = value;
++        }
++        break;
++    }
++    nrf52_periph_update_irq(s);
++}
++
++static const MemoryRegionOps nrf52_periph_ops = {
++    .read = nrf52_periph_read,
++    .write = nrf52_periph_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void nrf52_periph_reset_hold(Object *obj, ResetType type)
++{
++    NRF52PeriphState *s = NRF52_PERIPH(obj);
++
++    s->events = 0;
++    s->inten = 0;
++    s->routed = UINT32_MAX;
++    memset(s->regs, 0, sizeof(s->regs));
++    nrf52_periph_update_irq(s);
++}
++
++static void nrf52_periph_realize(DeviceState *dev, Error **errp)
++{
++    NRF52PeriphState *s = NRF52_PERIPH(dev);
++
++    if (!s->ppi) {
++        error_setg(errp, "ppi link not set");
++        return;
++    }
++    if (s->id >= NRF52_NUM_PERIPHS || s->ppi->periph[s->id]) {
++        error_setg(errp, "peripheral ID %u is not available", s->id);
++        return;
++    }
++    s->ppi->periph[s->id] = s;
++}
++
++static void nrf52_periph_init(Object *obj)
++{
++    NRF52PeriphState *s = NRF52_PERIPH(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->mmio, obj, &nrf52_periph_ops, s,
++                          object_get_typename(obj), NRF52_PERIPH_SIZE);
++    sysbus_init_mmio(sbd, &s->mmio);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static const Property nrf52_periph_properties[] = {
++    DEFINE_PROP_LINK("ppi", NRF52PeriphState, ppi, TYPE_NRF52_PPI,
++                     NRF52PPIState *),
++    DEFINE_PROP_UINT8("id", NRF52PeriphState, id, 0),
++};
++
++static void nrf52_periph_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = nrf52_periph_realize;
++    rc->phases.hold = nrf52_periph_reset_hold;
++    device_class_set_props(dc, nrf52_periph_properties);
++}
++
++/* Event generator units: TASKS_TRIGGER[n] sets EVENTS_TRIGGERED[n] */
++static void nrf52_egu_task(NRF52PeriphState *s, unsigned int task)
++{
++    if (task < 16) {
++        nrf52_event(s, task);
++    }
++}
++
++static void nrf52_egu_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->desc = "nRF52 event generator unit";
++    NRF52_PERIPH_CLASS(klass)->task = nrf52_egu_task;
++}
++
++static const TypeInfo nrf52_periph_types[] = {
++    {
++        .name = TYPE_NRF52_PPI,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(NRF52PPIState),
++        .instance_init = nrf52_ppi_init,
++        .class_init = nrf52_ppi_class_init,
++    }, {
++        .name = TYPE_NRF52_PERIPH,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(NRF52PeriphState),
++        .instance_init = nrf52_periph_init,
++        .class_size = sizeof(NRF52PeriphClass),
++        .class_init = nrf52_periph_class_init,
++        .abstract = true,
++    }, {
++        .name = "nrf52-egu",
++        .parent = TYPE_NRF52_PERIPH,
++        .class_init = nrf52_egu_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_periph_types)
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index b88accc..a5a84e6 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -417,3 +417,7 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
+ iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
+ iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
+ iommu_testdev_dma_armed(bool armed) "armed=%d"
++
++# nrf52_periph.c
++nrf52_task(const char *type, unsigned id, unsigned offset) "%s id %u task 0x%03x"
++nrf52_event(const char *type, unsigned id, unsigned offset) "%s id %u event 0x%03x"
+diff --git a/include/hw/misc/nrf52_periph.h b/include/hw/misc/nrf52_periph.h
+new file mode 100644
+index 0000000..7bcc129
+--- /dev/null
++++ b/include/hw/misc/nrf52_periph.h
+@@ -0,0 +1,73 @@
++/*
++ * nRF52 peripheral interface: tasks, events, shortcuts, interrupts and PPI
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_NRF52_PERIPH_H
++#define HW_MISC_NRF52_PERIPH_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define NRF52_PERIPH_BASE   0x40000000
++#define NRF52_PERIPH_SIZE   0x1000
++#define NRF52_NUM_PERIPHS   64
++
++/* Register offsets every peripheral shares */
++#define NRF52_EVENTS        0x100
++#define NRF52_SHORTS        0x200
++#define NRF52_INTEN         0x300
++#define NRF52_INTENSET      0x304
++#define NRF52_INTENCLR      0x308
++
++#define TYPE_NRF52_PPI "nrf52-ppi"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52PPIState, NRF52_PPI)
++
++#define TYPE_NRF52_PERIPH "nrf52-periph"
++OBJECT_DECLARE_TYPE(NRF52PeriphState, NRF52PeriphClass, NRF52_PERIPH)
++
++/* A SHORTS bit that triggers @task on @event. A table ends with mask 0. */
++typedef struct NRF52Short {
++    uint32_t mask;
++    uint8_t event;
++    uint8_t task;
++} NRF52Short;
++
++struct NRF52PeriphClass {
++    SysBusDeviceClass parent_class;
++    DeviceRealize parent_realize;
++    ResettablePhases parent_phases;
++
++    const NRF52Short *shorts;
++    /* Trigger the task at register offset @task * 4 */
++    void (*task)(NRF52PeriphState *s, unsigned int task);
++    /*
++     * Registers other than tasks, events, shortcuts and interrupt masks.
++     * Without these, a register reads back what was written to it.
++     */
++    uint32_t (*read)(NRF52PeriphState *s, hwaddr reg);
++    void (*write)(NRF52PeriphState *s, hwaddr reg, uint32_t value);
++    /* Set the interrupt mask, if there is more to it than s->inten */
++    void (*set_inten)(NRF52PeriphState *s, uint32_t value);
++};
++
++struct NRF52PeriphState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    qemu_irq irq;
++    NRF52PPIState *ppi;
++    uint8_t id;
++
++    uint32_t events;
++    uint32_t inten;
++    /* Events the PPI sees; all of them except in the RTC */
++    uint32_t routed;
++    uint32_t regs[NRF52_PERIPH_SIZE / 4];
++};
++
++/* Generate an event: set its register, run its shortcuts, tell the PPI */
++void nrf52_event(NRF52PeriphState *s, unsigned int event);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

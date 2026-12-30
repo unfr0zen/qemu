@@ -1,0 +1,193 @@
+From e310c15645e5e18365d6b9ea29e036abb1d920af Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 04/13] hw/watchdog: nRF52 WDT
+
+Expiry resets the SoC through CLOCK/POWER, which records the reason.
+---
+ MAINTAINERS             |   1 +
+ hw/watchdog/meson.build |   1 +
+ hw/watchdog/nrf52_wdt.c | 147 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 149 insertions(+)
+ create mode 100644 hw/watchdog/nrf52_wdt.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 57cb292..6093b3d 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1296,6 +1296,7 @@ S: Orphan
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
+ F: hw/timer/nrf52_timer.c
++F: hw/watchdog/nrf52_wdt.c
+ F: include/hw/misc/nrf52_clock.h
+ F: include/hw/misc/nrf52_periph.h
+ 
+diff --git a/hw/watchdog/meson.build b/hw/watchdog/meson.build
+index 7948f28..02ada5d 100644
+--- a/hw/watchdog/meson.build
++++ b/hw/watchdog/meson.build
+@@ -6,6 +6,7 @@ system_ss.add(when: 'CONFIG_WDT_IB700', if_true: files('wdt_ib700.c'))
+ system_ss.add(when: 'CONFIG_WDT_DIAG288', if_true: files('wdt_diag288.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('wdt_aspeed.c'))
+ system_ss.add(when: 'CONFIG_WDT_IMX2', if_true: files('wdt_imx2.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_wdt.c'))
+ system_ss.add(when: 'CONFIG_WDT_SBSA', if_true: files('sbsa_gwdt.c'))
+ specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_watchdog.c'))
+ system_ss.add(when: 'CONFIG_OMAP3630', if_true: files('omap3_wdt.c'))
+diff --git a/hw/watchdog/nrf52_wdt.c b/hw/watchdog/nrf52_wdt.c
+new file mode 100644
+index 0000000..787fe7a
+--- /dev/null
++++ b/hw/watchdog/nrf52_wdt.c
+@@ -0,0 +1,147 @@
++/*
++ * nRF52 watchdog
++ *
++ * Once started it cannot be stopped; every reload request register enabled
++ * in RREN must be written before it counts down. It keeps counting while the
++ * CPU sleeps or is halted by a debugger, whatever CONFIG says.
++ *
++ * Reference: nRF52832 Product Specification, "WDT - Watchdog timer"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "qemu/timer.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/nrf52_clock.h"
++
++#define TASK_START      0
++#define EVENT_TIMEOUT   0
++
++#define RUNSTATUS       0x400
++#define REQSTATUS       0x404
++#define CRV             0x504
++#define RREN            0x508
++#define CONFIG          0x50c
++#define RR              0x600
++#define NUM_RR          8
++
++#define RELOAD          0x6e524635
++#define WDT_HZ          32768
++
++#define TYPE_NRF52_WDT "nrf52-wdt"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52WDTState, NRF52_WDT)
++
++struct NRF52WDTState {
++    NRF52PeriphState parent_obj;
++
++    QEMUTimer timer;
++    NRF52ClockState *clock;
++};
++
++static void wdt_reload(NRF52WDTState *s)
++{
++    uint32_t *regs = NRF52_PERIPH(s)->regs;
++
++    regs[REQSTATUS / 4] = regs[RREN / 4];
++    timer_mod_ns(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                 muldiv64((uint64_t)regs[CRV / 4] + 1, NANOSECONDS_PER_SECOND,
++                          WDT_HZ));
++}
++
++static void wdt_expire(void *opaque)
++{
++    NRF52WDTState *s = opaque;
++
++    nrf52_event(NRF52_PERIPH(s), EVENT_TIMEOUT);
++    nrf52_clock_reset_request(s->clock, NRF52_RESET_DOG);
++}
++
++static void wdt_task(NRF52PeriphState *p, unsigned int task)
++{
++    if (task == TASK_START && !p->regs[RUNSTATUS / 4]) {
++        p->regs[RUNSTATUS / 4] = 1;
++        wdt_reload(NRF52_WDT(p));
++    }
++}
++
++static void wdt_write(NRF52PeriphState *p, hwaddr reg, uint32_t value)
++{
++    switch (reg) {
++    case RUNSTATUS:
++    case REQSTATUS:
++        break;
++    case CRV:
++    case RREN:
++    case CONFIG:
++        /* Locked while the watchdog runs */
++        if (!p->regs[RUNSTATUS / 4]) {
++            p->regs[reg / 4] = value;
++        }
++        break;
++    case RR ... RR + NUM_RR * 4 - 1:
++        if (value == RELOAD && p->regs[RUNSTATUS / 4]) {
++            p->regs[REQSTATUS / 4] &= ~BIT((reg - RR) / 4);
++            if (!p->regs[REQSTATUS / 4]) {
++                wdt_reload(NRF52_WDT(p));
++            }
++        }
++        break;
++    default:
++        p->regs[reg / 4] = value;
++        break;
++    }
++}
++
++static void wdt_reset_hold(Object *obj, ResetType type)
++{
++    uint32_t *regs = NRF52_PERIPH(obj)->regs;
++
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    regs[REQSTATUS / 4] = 1;
++    regs[CRV / 4] = UINT32_MAX;
++    regs[RREN / 4] = 1;
++    regs[CONFIG / 4] = 1;
++    timer_del(&NRF52_WDT(obj)->timer);
++}
++
++static void wdt_init(Object *obj)
++{
++    NRF52WDTState *s = NRF52_WDT(obj);
++
++    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, wdt_expire, s);
++}
++
++static const Property wdt_properties[] = {
++    DEFINE_PROP_LINK("clock", NRF52WDTState, clock, TYPE_NRF52_CLOCK,
++                     NRF52ClockState *),
++};
++
++static void wdt_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    dc->desc = "nRF52 watchdog";
++    set_bit(DEVICE_CATEGORY_WATCHDOG, dc->categories);
++    device_class_set_props(dc, wdt_properties);
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       wdt_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->task = wdt_task;
++    k->write = wdt_write;
++}
++
++static const TypeInfo nrf52_wdt_types[] = {
++    {
++        .name = TYPE_NRF52_WDT,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52WDTState),
++        .instance_init = wdt_init,
++        .class_init = wdt_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_wdt_types)
+-- 
+2.54.0 (Apple Git-157)
+

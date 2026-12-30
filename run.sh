@@ -48,6 +48,9 @@
 #                                   #   system-update slot; --root0 back), as
 #                                   #   a system update switches it
 #   ./run.sh --temperature-sensors # two paired KR1 test peers on Diamond3 BLE
+#   ./run.sh --kr1 FILE          # a Nest Temperature Sensor from its flash
+#                                   #   dump, in range of the diamond3's or
+#                                   #   onyx's Bluetooth radio
 #   ./run.sh --j49 --lcd-panel P # the panel LCD_ID names on a Display-2.11
 #                                   #   or later: tianma (default) or renesas
 #   ./run.sh --diamond3 [--ui]   # diamond3 (the default machine)
@@ -100,6 +103,7 @@ sleep=0
 hostname=""
 stock_image=""
 temperature_sensors=0
+kr1=""
 lcd_panel=""
 mqtt=""
 nic_extra=""
@@ -135,6 +139,7 @@ while [ $# -gt 0 ]; do
         --nand) nand_arg="$2"; shift 2 ;;
         --ui-port) ui_port="$2"; shift 2 ;;
         --temperature-sensors) temperature_sensors=1; shift ;;
+        --kr1) kr1="$2"; shift 2 ;;
         --lcd-panel) lcd_panel="$2"; shift 2 ;;
         --mqtt) mqtt="$2"; shift 2 ;;
         --nic-extra) nic_extra="$nic_extra,$2"; shift 2 ;;
@@ -150,6 +155,20 @@ machine=${machine_option:-diamond3}
 if [ "$temperature_sensors" = 1 ] && [ "$machine" != diamond3 ]; then
     echo "ERROR: --temperature-sensors requires diamond3" >&2
     exit 1
+fi
+if [ -n "$kr1" ]; then
+    if { [ "$machine" != diamond3 ] && [ "$machine" != onyx ]; } || [ -n "$stock_image" ]; then
+        echo "ERROR: --kr1 needs diamond3 or onyx and a normal boot" >&2
+        exit 1
+    fi
+    if [ "$builddir" = build-docker ] || [ "$QEMU_FORCE_DOCKER" = 1 ]; then
+        echo "ERROR: --kr1 needs a native build (./setup.sh)" >&2
+        exit 1
+    fi
+    if [ ! -f "$kr1" ]; then
+        echo "ERROR: sensor flash dump not found: $kr1" >&2
+        exit 1
+    fi
 fi
 if [ -n "$lcd_panel" ]; then
     case "$lcd_panel" in tianma|renesas) ;; *) echo "ERROR: --lcd-panel is tianma or renesas" >&2; exit 1 ;; esac
@@ -411,6 +430,16 @@ if [ -n "$ssh_port" ]; then
         nic_extra="$nic_extra,hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     fi
 fi
+# The sensor (--kr1) is a second QEMU, on a network of its own with the
+# thermostat's Bluetooth radio. Its flash sits next to the NAND: the counter
+# in it only goes up, and the thermostat takes an older one for a replay.
+start_kr1() {
+    air=$(mktemp -d "${TMPDIR:-/tmp}/nest-ble.XXXXXX")
+    python3 "$script_path/boards/kr1/launch.py" --qemu "$QEMU" --dump "$kr1" \
+        --flash "$NAND.kr1" --air "$air" --parent $$ &
+    BLE_ARGS="-M ble-netdev=ble -netdev dgram,id=ble,local.type=unix,local.path=$air/thermostat,remote.type=unix,remote.path=$air/sensor"
+}
+BLE_ARGS=""
 if [ "$machine" = onyx ]; then
     tag="imx6-qemu-build:$(shasum -a 256 "$script_path/docker/Dockerfile" | cut -c1-12)"
     # Every boot runs the mask ROM, which finds U-Boot by the boot blocks.
@@ -431,7 +460,7 @@ if [ "$machine" = onyx ]; then
                 -w "$repo_root" "$tag" "$QEMU" -M "$onyx_machine" $onyx_pre \
                 -drive if=none,id=nand,format=raw,file="$NAND",snapshot=off
         else
-            python3 "$script_path/scripts/provision.py" --onyx $onyx_sleep -- "$QEMU" -M "$onyx_machine" $onyx_pre \
+            python3 "$script_path/scripts/provision.py" --onyx $onyx_sleep ${kr1:+--sensor "$kr1"} -- "$QEMU" -M "$onyx_machine" $onyx_pre \
                 -drive if=none,id=nand,format=raw,file="$NAND",snapshot=off
         fi || echo "provision: booting the unit as it is" >&2
     fi
@@ -439,7 +468,9 @@ if [ "$machine" = onyx ]; then
     case "$*" in
         *-nic*|*-netdev*|*-net\ *) onyx_nic="" ;;
     esac
-    set -- --nic "$onyx_nic" -- "$@"
+    [ -n "$kr1" ] && start_kr1
+    # shellcheck disable=SC2086 # BLE_ARGS is a word list
+    set -- --nic "$onyx_nic" -- $BLE_ARGS "$@"
     if [ "$builddir" = build-docker ] || [ "$QEMU_FORCE_DOCKER" = 1 ]; then
         set -- --docker "$tag" "$@"
         [ -n "$ssh_port" ] && set -- --publish "$ssh_port" "$@"
@@ -478,6 +509,7 @@ run_provision() {
     [ "$omap" != 1 ] && [ -n "$root" ] && set -- --root "$root" "$@"
     [ "$sleep" = 1 ] && set -- --sleep "$@"
     [ "$omap" != 1 ] && [ -n "$hostname" ] && set -- --hostname "$hostname" "$@"
+    [ -n "$kr1" ] && set -- --sensor "$kr1" "$@"
     if [ "$use_docker" = 1 ]; then
         python3 "$script_path/scripts/provision.py" "$@" -- \
             docker run --rm -i --init -v "$repo_root:$repo_root" \
@@ -706,6 +738,8 @@ if [ "$host_gpu" = auto ]; then
 fi
 [ "$host_gpu" = 1 ] && set -- -global vivante-gc.host-gpu=on "$@"
 
+[ -n "$kr1" ] && start_kr1
+
 # With --ui on a terminal the terminal is ui.py's; QEMU keeps off it.
 [ "$keyboard" = 1 ] && exec < /dev/null
 if [ "$use_docker" = 1 ]; then
@@ -737,6 +771,6 @@ fi
 
     exec "$QEMU" $MACHINE_ARGS $extra $ICOUNT_ARGS \
         -drive if=none,id=nand,format=raw,file="$NAND",snapshot=$NAND_SNAP \
-        $NIC_ARGS \
+        $NIC_ARGS $BLE_ARGS \
         $UI_ARGS $USB_ARGS \
         "$@"

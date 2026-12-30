@@ -2,7 +2,7 @@
 
 Guidance for coding agents working in this repository.
 
-QEMU machines that boot the stock firmware of Nest Learning Thermostats from a user-supplied NAND image: `-M diamond3` (i.MX6SoloX), `-M j49` (TI AM3703), and development Linux support for `-M onyx` (Nest Thermostat E, i.MX6UL). The user-supplied mask ROMs are tracked at `roms/diamond3/bootrom.bin` and `roms/onyx/bootrom.bin`. NAND images, signed U-Boot and other firmware remain external and must not be added.
+QEMU machines that boot the stock firmware of Nest Learning Thermostats from a user-supplied NAND image: `-M diamond3` (i.MX6SoloX), `-M j49` (TI AM3703), and development Linux support for `-M onyx` (Nest Thermostat E, i.MX6UL). `-M kr1` (nRF52832) boots the Nest Temperature Sensor from a flash dump. The user-supplied mask ROMs are tracked at `roms/diamond3/bootrom.bin` and `roms/onyx/bootrom.bin`. NAND images, signed U-Boot and other firmware remain external and must not be added.
 
 ## Commands
 
@@ -39,12 +39,12 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 
 ## Architecture
 
-**The machines are a patch series, not a fork.** `patches/` (on QEMU v11.0.0, `98b060d`) is the source of truth; `qemu-src/` is a gitignored clone. `patches/common/` holds the models more than one board uses (and generic QEMU changes); `patches/{diamond3,j49,mimxrt1061,onyx}/` the rest of each board. One patch per device model, numbered 0001..N per directory; `setup.sh` applies `patches/*/*.patch` in name order, one at a time with `git apply` (a later patch may touch a file an earlier one creates), and skips applying if `qemu-src/hw/arm/flintstone.c` exists. **Never pile a fix on top: revise the patch that introduced the model** (git am the series into `qemu-src/`, `--fixup` + `rebase --autosquash --update-refs`, regenerate each directory; docs/qemu.md, "Developing the machine"). Only a new device model gets a new patch, in its board's directory, or in `common/` if another board uses it. Subjects use QEMU's prefixes (`hw/arm: ...`, `hw/net: ...`). Patch-to-model maps: docs/qemu.md "Hardware model" (diamond3), docs/qemu-j49.md "Hardware model" (j49).
+**The machines are a patch series, not a fork.** `patches/` (on QEMU v11.0.0, `98b060d`) is the source of truth; `qemu-src/` is a gitignored clone. `patches/common/` holds the models more than one board uses (and generic QEMU changes); `patches/{diamond3,j49,kr1,mimxrt1061,onyx}/` the rest of each board. One patch per device model, numbered 0001..N per directory; `setup.sh` applies `patches/*/*.patch` in name order, one at a time with `git apply` (a later patch may touch a file an earlier one creates), and skips applying if `qemu-src/hw/arm/flintstone.c` exists. **Never pile a fix on top: revise the patch that introduced the model** (git am the series into `qemu-src/`, `--fixup` + `rebase --autosquash --update-refs`, regenerate each directory; docs/qemu.md, "Developing the machine"). Only a new device model gets a new patch, in its board's directory, or in `common/` if another board uses it. Subjects use QEMU's prefixes (`hw/arm: ...`, `hw/net: ...`). Patch-to-model maps: docs/qemu.md "Hardware model" (diamond3), docs/qemu-j49.md "Hardware model" (j49).
 
 - diamond3: i.MX6SX SoC container + `diamond3` machine, GPMI NAND/BCH, a boot-ROM stub that loads U-Boot from NAND (applies the IVT's DCD), LCDIF, Vivante GC400T GPU (software 3D pipeline), BCM43341 SDIO Wi-Fi, vf610 ADC magwheel, PWM piezo, EM357 Thread radio SPI.
 - j49: OMAP3 peripherals (INTC, GP timers, PRCM, GPMC+BCH4 NAND, TPS65921, UART, I2C, GPIO, WDT, MMCHS, McSPI, SDMA, DSS with its RFBI) + `j49` machine with either Display-2.11 panel (`lcd-panel`: Tianma or Renesas R61529A1), WL1271 Wi-Fi, ADBS-A320 ring sensor.
 
-- onyx: i.MX6UL with MMDC, GPMI/BCH, LCDIF, LM3695, GPIO button, peripheral USB, SDMA (ECSPI and UART transfers) ADC1 (battery, ring Hall pair) PWM8 (piezo), the BCM43341 WiFi on usdhc2 and the OpenThread NCP's SPI port (`spinel-ncp`) on ECSPI4; `ui/backplate.py --board onyx` on UART3. Closed fuses are the default; `secure-boot=off` selects open development fuses. `run.sh --onyx` boots through the mask ROM (`boot-rom=`): NAND boot blocks, HAB on CAAM/SNVS, or SDP over USB.
+- onyx: i.MX6UL with MMDC, GPMI/BCH, LCDIF, LM3695, GPIO button, peripheral USB, SDMA (ECSPI and UART transfers) ADC1 (battery, ring Hall pair) PWM8 (piezo), the BCM43341 WiFi on usdhc2 and its Bluetooth on UART2 (H4 HCI, LE scanner), and the OpenThread NCP's SPI port (`spinel-ncp`) on ECSPI4; `ui/backplate.py --board onyx` on UART3. Closed fuses are the default; `secure-boot=off` selects open development fuses. `run.sh --onyx` boots through the mask ROM (`boot-rom=`): NAND boot blocks, HAB on CAAM/SNVS, or SDP over USB.
 
 **Host side (Python, standard library only)** — QEMU exposes chardevs and QMP over sockets; these processes are the "rest of the hardware":
 
@@ -57,12 +57,13 @@ shellcheck --severity=warning $(git ls-files '*.sh')
 - `ui/spinel_ncp.py` — the onyx's OpenThread spinel NCP application behind the `spinel-ncp` device's chardev (SPI headers in QEMU, spinel here).
 - `ui/mcp_server.py` — MCP server (`nest` in `.mcp.json`) wrapping ui.py's HTTP API: screenshots, recordings (ffmpeg if present), inputs, console, files, clock, backplate, QMP. Requires a running `./run.sh --ui`.
 - `scripts/skip-setup.py` — standalone helper: skip OOB setup on a running unit.
-- `boards/<machine>/` — host code for one board only: `j49/j49_env.py` (read/edit the j49 U-Boot env on a raw NAND with fresh BCH4 ECC), `diamond/diamond_radio.py` (diamond CC2530 UART2 endpoint). `onyx/onyx_env.py` constructs the working NAND with embedded U-Boot and selected volumes, without editing UBIFS contents, and writes the mask ROM's boot blocks (`--boot-blocks`); `onyx/launch.py` supervises NAND boot and the serial/QMP UI. Shared helpers take `--board` instead.
+- `boards/<machine>/` — host code for one board only: `j49/j49_env.py` (read/edit the j49 U-Boot env on a raw NAND with fresh BCH4 ECC), `diamond/diamond_radio.py` (diamond CC2530 UART2 endpoint). `onyx/onyx_env.py` constructs the working NAND with embedded U-Boot and selected volumes, without editing UBIFS contents, and writes the mask ROM's boot blocks (`--boot-blocks`); `onyx/launch.py` supervises NAND boot and the serial/QMP UI. `kr1/launch.py` runs the sensor QEMU next to a thermostat (`run.sh --kr1`). Shared helpers take `--board` instead.
 
 `--nlclient FILE` execs `../nlclient/tools/run_ui_test.py`, a sibling repo not in this tree.
 
 ## Docs
 
+- `docs/qemu-kr1.md` — Nest Temperature Sensor (`kr1`): running a flash dump, the BLE link to a thermostat (`run.sh --kr1`, `ble-netdev`), hardware model.
 - `docs/qemu-onyx.md` — Nest Thermostat E (`onyx`) NAND/Linux boot through the mask ROM, and its USB SDP.
 - `docs/qemu.md`, `docs/qemu-j49.md` — usage, NAND state, network, pre-boot, hardware model, debugging (`-d unimp`, gdb, symbol recovery), not-yet-modelled list.
 - `docs/spec-flintstone.md`, `docs/spec-j49.md` — board memory maps and peripherals.

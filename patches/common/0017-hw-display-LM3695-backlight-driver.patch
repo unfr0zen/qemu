@@ -1,7 +1,7 @@
-From de33ffda62a9ca67ae35529e8c51be76e330d314 Mon Sep 17 00:00:00 2001
+From 6df32aeeb0f4dfad6302fc9a04094797a73ba95d Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 17/21] hw/display: LM3695 backlight driver
+Subject: [PATCH 17/23] hw/display: LM3695 backlight driver
 
 The LM3695 panel backlight driver on I2C, used by the diamond3 and onyx
 displays.

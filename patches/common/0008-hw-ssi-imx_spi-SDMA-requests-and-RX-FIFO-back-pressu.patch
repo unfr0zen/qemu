@@ -1,7 +1,7 @@
-From 7dc83af57595171b1fb172c96ae13d8b6b256963 Mon Sep 17 00:00:00 2001
+From bf9a6a0e8b8d8d9580fd771c72cf49b71e7cdedf Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 08/21] hw/ssi: imx_spi: SDMA requests and RX FIFO
+Subject: [PATCH 08/23] hw/ssi: imx_spi: SDMA requests and RX FIFO
  back-pressure
 
 ECSPI DMA requests for the SDMA scripts, and the exchange holds while

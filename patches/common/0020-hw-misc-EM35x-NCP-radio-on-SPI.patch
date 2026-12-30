@@ -1,7 +1,7 @@
-From 8d83b954e17083b99153dabaa21cc66c4f6293c9 Mon Sep 17 00:00:00 2001
+From 4c9f5afaf17beb5049ca9d406d39520f4dc3337a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 20/21] hw/misc: EM35x NCP radio on SPI
+Subject: [PATCH 20/23] hw/misc: EM35x NCP radio on SPI
 
 The EM357 radio's SPI port: the SPI framing lives here, the NCP
 application behind a chardev. protocol=spip speaks EZSP-SPI for an

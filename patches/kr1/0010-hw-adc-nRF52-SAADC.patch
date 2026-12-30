@@ -1,0 +1,245 @@
+From 873a597cb9d3284ae97170ddc60262c2ddfd5fc9 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 10/13] hw/adc: nRF52 SAADC
+
+Inputs are properties in millivolts.
+---
+ MAINTAINERS          |   1 +
+ hw/adc/meson.build   |   1 +
+ hw/adc/nrf52_saadc.c | 201 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 203 insertions(+)
+ create mode 100644 hw/adc/nrf52_saadc.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 4c75380..d3b3c54 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1293,6 +1293,7 @@ F: docs/system/arm/nrf.rst
+ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
++F: hw/adc/nrf52_saadc.c
+ F: hw/gpio/nrf52_gpio.c
+ F: hw/i2c/nrf52_twi.c
+ F: hw/misc/nrf52_clock.c
+diff --git a/hw/adc/meson.build b/hw/adc/meson.build
+index 8574ecb..a59fef7 100644
+--- a/hw/adc/meson.build
++++ b/hw/adc/meson.build
+@@ -2,4 +2,5 @@ system_ss.add(when: 'CONFIG_STM32F2XX_ADC', if_true: files('stm32f2xx_adc.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx6_adc.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_adc.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_adc.c'))
++system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52_saadc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq-xadc.c'))
+diff --git a/hw/adc/nrf52_saadc.c b/hw/adc/nrf52_saadc.c
+new file mode 100644
+index 0000000..63cdf26
+--- /dev/null
++++ b/hw/adc/nrf52_saadc.c
+@@ -0,0 +1,201 @@
++/*
++ * nRF52 SAADC
++ *
++ * Single-ended conversions of the voltages set on the ain0-mv to ain7-mv
++ * properties and of the supply. Oversampling, limits and continuous sampling
++ * are not modelled.
++ *
++ * Reference: nRF52832 Product Specification, "SAADC - Successive
++ * approximation analog-to-digital converter"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "exec/cpu-common.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/nrf52_periph.h"
++
++enum { TASK_START, TASK_SAMPLE, TASK_STOP, TASK_CALIBRATEOFFSET };
++
++enum {
++    EVENT_STARTED, EVENT_END, EVENT_DONE, EVENT_RESULTDONE,
++    EVENT_CALIBRATEDONE, EVENT_STOPPED,
++};
++
++#define STATUS          0x400
++#define CH              0x510
++#define CH_SIZE         0x10
++#define CH_PSELP        0x0
++#define CH_CONFIG       0x8
++#define NUM_CHANNELS    8
++#define RESOLUTION      0x5f0
++#define RESULT_PTR      0x62c
++#define RESULT_MAXCNT   0x630
++#define RESULT_AMOUNT   0x634
++
++#define PSELP_AIN0      1
++#define PSELP_VDD       9
++#define NUM_AIN         8
++
++#define REFERENCE_MV    600
++#define SAMPLE_NS       (12 * SCALE_US)
++#define CALIBRATE_NS    (50 * SCALE_US)
++
++#define TYPE_NRF52_SAADC "nrf52-saadc"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52SAADCState, NRF52_SAADC)
++
++struct NRF52SAADCState {
++    NRF52PeriphState parent_obj;
++
++    QEMUTimer sample;
++    QEMUTimer calibrate;
++    bool started;
++    uint32_t ptr;
++    uint32_t vdd_mv;
++    uint32_t ain_mv[NUM_AIN];
++};
++
++static int16_t saadc_convert(NRF52SAADCState *s, unsigned int ch)
++{
++    /* CONFIG.GAIN, times 12 */
++    static const uint8_t gains[] = { 2, 3, 3, 4, 6, 12, 24, 48 };
++    uint32_t *regs = NRF52_PERIPH(s)->regs;
++    uint32_t pselp = regs[(CH + ch * CH_SIZE + CH_PSELP) / 4];
++    uint32_t config = regs[(CH + ch * CH_SIZE + CH_CONFIG) / 4];
++    unsigned int bits = 8 + 2 * (regs[RESOLUTION / 4] & 3);
++    uint32_t gain = gains[extract32(config, 8, 3)];
++    uint32_t reference = extract32(config, 12, 1) ? s->vdd_mv / 4 :
++                         REFERENCE_MV;
++    uint32_t mv = 0;
++
++    if (pselp >= PSELP_AIN0 && pselp < PSELP_AIN0 + NUM_AIN) {
++        mv = s->ain_mv[pselp - PSELP_AIN0];
++    } else if (pselp == PSELP_VDD) {
++        mv = s->vdd_mv;
++    }
++    return MIN(((uint64_t)mv * gain << bits) / (12 * reference),
++               MAKE_64BIT_MASK(0, bits));
++}
++
++static void saadc_sampled(void *opaque)
++{
++    NRF52SAADCState *s = opaque;
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++
++    p->regs[STATUS / 4] = 0;
++    for (unsigned int ch = 0; ch < NUM_CHANNELS; ch++) {
++        uint8_t result[2];
++
++        if (!p->regs[(CH + ch * CH_SIZE + CH_PSELP) / 4]) {
++            continue;
++        }
++        stw_le_p(result, saadc_convert(s, ch));
++        cpu_physical_memory_write(s->ptr + p->regs[RESULT_AMOUNT / 4] * 2,
++                                  result, sizeof(result));
++        p->regs[RESULT_AMOUNT / 4]++;
++        nrf52_event(p, EVENT_DONE);
++        nrf52_event(p, EVENT_RESULTDONE);
++        if (p->regs[RESULT_AMOUNT / 4] >= p->regs[RESULT_MAXCNT / 4]) {
++            s->started = false;
++            nrf52_event(p, EVENT_END);
++            break;
++        }
++    }
++}
++
++static void saadc_calibrated(void *opaque)
++{
++    nrf52_event(opaque, EVENT_CALIBRATEDONE);
++}
++
++static void saadc_task(NRF52PeriphState *p, unsigned int task)
++{
++    NRF52SAADCState *s = NRF52_SAADC(p);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    switch (task) {
++    case TASK_START:
++        s->started = true;
++        s->ptr = p->regs[RESULT_PTR / 4];
++        p->regs[RESULT_AMOUNT / 4] = 0;
++        nrf52_event(p, EVENT_STARTED);
++        break;
++    case TASK_SAMPLE:
++        if (s->started) {
++            p->regs[STATUS / 4] = 1;
++            timer_mod_ns(&s->sample, now + SAMPLE_NS);
++        }
++        break;
++    case TASK_STOP:
++        timer_del(&s->sample);
++        p->regs[STATUS / 4] = 0;
++        s->started = false;
++        nrf52_event(p, EVENT_STOPPED);
++        break;
++    case TASK_CALIBRATEOFFSET:
++        timer_mod_ns(&s->calibrate, now + CALIBRATE_NS);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-saadc: task 0x%03x\n", task * 4);
++        break;
++    }
++}
++
++static void saadc_reset_hold(Object *obj, ResetType type)
++{
++    NRF52SAADCState *s = NRF52_SAADC(obj);
++
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    timer_del(&s->sample);
++    timer_del(&s->calibrate);
++    s->started = false;
++}
++
++static void saadc_init(Object *obj)
++{
++    NRF52SAADCState *s = NRF52_SAADC(obj);
++
++    timer_init_ns(&s->sample, QEMU_CLOCK_VIRTUAL, saadc_sampled, s);
++    timer_init_ns(&s->calibrate, QEMU_CLOCK_VIRTUAL, saadc_calibrated, s);
++}
++
++static const Property saadc_properties[] = {
++    DEFINE_PROP_UINT32("vdd-mv", NRF52SAADCState, vdd_mv, 3000),
++    DEFINE_PROP_UINT32("ain0-mv", NRF52SAADCState, ain_mv[0], 0),
++    DEFINE_PROP_UINT32("ain1-mv", NRF52SAADCState, ain_mv[1], 0),
++    DEFINE_PROP_UINT32("ain2-mv", NRF52SAADCState, ain_mv[2], 0),
++    DEFINE_PROP_UINT32("ain3-mv", NRF52SAADCState, ain_mv[3], 0),
++    DEFINE_PROP_UINT32("ain4-mv", NRF52SAADCState, ain_mv[4], 0),
++    DEFINE_PROP_UINT32("ain5-mv", NRF52SAADCState, ain_mv[5], 0),
++    DEFINE_PROP_UINT32("ain6-mv", NRF52SAADCState, ain_mv[6], 0),
++    DEFINE_PROP_UINT32("ain7-mv", NRF52SAADCState, ain_mv[7], 0),
++};
++
++static void saadc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    dc->desc = "nRF52 SAADC";
++    device_class_set_props(dc, saadc_properties);
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       saadc_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->task = saadc_task;
++}
++
++static const TypeInfo nrf52_saadc_types[] = {
++    {
++        .name = TYPE_NRF52_SAADC,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52SAADCState),
++        .instance_init = saadc_init,
++        .class_init = saadc_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_saadc_types)
+-- 
+2.54.0 (Apple Git-157)
+

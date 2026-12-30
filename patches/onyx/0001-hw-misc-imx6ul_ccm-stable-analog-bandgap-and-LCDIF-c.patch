@@ -1,7 +1,7 @@
-From c805390f9f9fd15dfabb163ae0f3b600f73f0e03 Mon Sep 17 00:00:00 2001
+From 3f84a788e7fb9a360eae6a48815ea96dd610ed42 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 1/8] hw/misc: imx6ul_ccm: stable analog bandgap and LCDIF
+Subject: [PATCH 1/9] hw/misc: imx6ul_ccm: stable analog bandgap and LCDIF
  clock reset
 
 Report a stable analog bandgap, reset LCDIF1_CLK_SEL to a valid parent,

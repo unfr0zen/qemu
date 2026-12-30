@@ -12,7 +12,23 @@ executed. The resulting GTL endpoint sends `GAPM_DEVICE_READY_IND` and
 handles reset, device configuration, address queries, advertising/scan
 start and cancellation. Unsupported operations return GTL errors.
 
-## Paired Nest Temperature Sensors
+## Nest Temperature Sensors on the air
+
+`./run.sh --kr1 FILE` runs a sensor's own firmware in radio range; see
+[its guide](qemu-kr1.md). With `-M diamond3,ble-netdev=ID` the radio behaves
+like the application nlclient loads into the DA14580's RAM:
+
+- It scans one advertising channel at a time, 10.24 seconds each, during the
+  window nlclient sets (10.5 seconds every five minutes).
+- It keeps up to 12 advertisements that name the service, come from a sensor
+  in the filter and are strong enough, and reports them when the window
+  closes. With a window as long as the period it reports each at once.
+
+nlclient puts the radio in this role only when the unit belongs to an
+account: with a `structure_id` in its settings on the older of Nest's two
+services, or fully provisioned, Thread included, on the newer one.
+
+## Emulated temperature sensors
 
 `./run.sh --diamond3 --temperature-sensors` enables two KR1 thermometers
 on the emulated radio. Hall advertises 20.8 °C and Office advertises
@@ -72,6 +88,8 @@ The QOM object `/chardevs/diamond3-ble` has these writable Boolean properties:
 | `peer-present` | Advertise an optional virtual HCI peripheral while scanning |
 | `temperature-sensors` | Enable the Nest GTL sensor commands and the two KR1 peers |
 
+The string property `netdev`, set at start, is the machine's `ble-netdev`.
+
 Change properties with QMP `qom-set`; stop `btattach` before switching
 personalities. A full machine reset preserves personality selection.
 A GPIO reset clears download, connection and scanning state.
@@ -80,7 +98,7 @@ The test peer is `02:00:00:00:00:01`, named `QEMU BLE test peer`, with
 synthetic RSSI −45 dBm. It supports active/passive discovery, one central
 connection, 23-byte ATT MTU, GAP Device Name/Appearance and Device
 Information Manufacturer (`QEMU`) reads, and disconnect. It is absent by
-default. There is no host Bluetooth passthrough, RF link, pairing,
+default. There is no host Bluetooth passthrough, pairing,
 encryption, notifications, arbitrary peripheral application or DA14580
 Cortex-M0 execution. The advertised capabilities exclude encryption.
 

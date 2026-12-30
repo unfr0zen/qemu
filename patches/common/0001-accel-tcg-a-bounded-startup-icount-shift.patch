@@ -1,7 +1,7 @@
-From 53388c48bf5fd77b475a232507ef590e9e79333f Mon Sep 17 00:00:00 2001
+From 45eb0eac18badebcb0e38ef851d28a7d22112052 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 01/21] accel/tcg: a bounded startup icount shift
+Subject: [PATCH 01/23] accel/tcg: a bounded startup icount shift
 
 Run at the startup icount shift for a fixed number of instructions
 after reset, then at the configured one. The vCPU budget splits at the

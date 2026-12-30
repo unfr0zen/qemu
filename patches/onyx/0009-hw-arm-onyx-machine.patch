@@ -1,7 +1,7 @@
-From d9c32f8c52b46fa2217665345ba4a742d369fcad Mon Sep 17 00:00:00 2001
+From 51ce5c1aa39f9431cde416e3bf883c659c134d10 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 8/8] hw/arm: onyx machine
+Subject: [PATCH 9/9] hw/arm: onyx machine
 
 The Nest Thermostat E ('onyx'): memory, NAND and board identity, U-Boot
 from the NAND boot partition, development Linux and mask ROM USB boot,
@@ -11,12 +11,12 @@ PWM8, the BCM43341 on usdhc2 and the Thread radio on ECSPI4.
  MAINTAINERS        |   5 +
  hw/arm/Kconfig     |   9 +
  hw/arm/meson.build |   1 +
- hw/arm/onyx.c      | 428 +++++++++++++++++++++++++++++++++++++++++++++
- 4 files changed, 443 insertions(+)
+ hw/arm/onyx.c      | 473 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 488 insertions(+)
  create mode 100644 hw/arm/onyx.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 8694819..e3aa230 100644
+index f6e2685..c96767e 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
 @@ -896,6 +896,11 @@ L: qemu-arm@nongnu.org
@@ -32,7 +32,7 @@ index 8694819..e3aa230 100644
  L: qemu-arm@nongnu.org
  S: Orphan
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 6ae0563..588eed7 100644
+index 6ce5927..b50eb0d 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -224,6 +224,15 @@ config FLINTSTONE
@@ -52,10 +52,10 @@ index 6ae0563..588eed7 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 200901b..1f429d1 100644
+index 6c01f3a..50e0343 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -93,6 +93,7 @@ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MP_EVK', if_true: files('imx8mp-evk.c'))
+@@ -95,6 +95,7 @@ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MP_EVK', if_true: files('imx8mp-evk.c'))
  arm_ss.add(when: 'CONFIG_ARM_SMMUV3', if_true: files('smmuv3.c'))
  arm_ss.add(when: 'CONFIG_ARM_SMMUV3_ACCEL', if_true: files('smmuv3-accel.c'))
  arm_common_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('fsl-imx6ul.c', 'mcimx6ul-evk.c'))
@@ -65,10 +65,10 @@ index 200901b..1f429d1 100644
    'xen-stubs.c',
 diff --git a/hw/arm/onyx.c b/hw/arm/onyx.c
 new file mode 100644
-index 0000000..40b6545
+index 0000000..425010e
 --- /dev/null
 +++ b/hw/arm/onyx.c
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,473 @@
 +/*
 + * Nest Thermostat E (Onyx), i.MX6UL.
 + *
@@ -79,6 +79,8 @@ index 0000000..40b6545
 +#include "qemu/bswap.h"
 +#include "qemu/error-report.h"
 +#include "qemu/units.h"
++#include "chardev/char-bcm43341.h"
++#include "chardev/char.h"
 +#include "hw/arm/fsl-imx6ul.h"
 +#include "hw/core/loader.h"
 +#include "hw/i2c/i2c.h"
@@ -98,6 +100,7 @@ index 0000000..40b6545
 +#include "system/block-backend-io.h"
 +#include "system/reset.h"
 +#include "system/qtest.h"
++#include "system/system.h"
 +
 +#define TYPE_ONYX_MACHINE MACHINE_TYPE_NAME("onyx")
 +OBJECT_DECLARE_SIMPLE_TYPE(OnyxMachineState, ONYX_MACHINE)
@@ -108,6 +111,7 @@ index 0000000..40b6545
 +    bool secure_boot;
 +    bool usb_boot;
 +    char *boot_rom;
++    char *ble_netdev;
 +};
 +
 +#define ONYX_RAM_SIZE (128 * MiB)
@@ -287,6 +291,27 @@ index 0000000..40b6545
 +}
 +
 +/*
++ * The BCM43341's Bluetooth half on UART2, unless -serial names another
++ * device. Its BT_REG_ON is GPIO2_IO1 (rfkill-gpio's "BLE").
++ */
++static Chardev *onyx_create_ble(OnyxMachineState *s, FslIMX6ULState *soc)
++{
++    Chardev *ble;
++
++    if (serial_hd(1)) {
++        return NULL;
++    }
++    ble = qemu_chardev_new("onyx-ble", TYPE_BCM43341_BT, NULL, NULL,
++                           &error_fatal);
++    if (s->ble_netdev) {
++        object_property_set_str(OBJECT(ble), "netdev", s->ble_netdev,
++                                &error_fatal);
++    }
++    qdev_prop_set_chr(DEVICE(&soc->uart[1]), "chardev", ble);
++    return ble;
++}
++
++/*
 + * The Thread radio: an EM358 running OpenThread's NCP on ECSPI4, chip
 + * select GPIO2_IO15, nRESET GPIO2_IO19 (the em35x-gpios exporter's
 + * "reset"), nWAKE GPIO2_IO2 ("wake", the bootloader's bootmode), its
@@ -312,6 +337,7 @@ index 0000000..40b6545
 +{
 +    DeviceState *soc, *board, *adc;
 +    BlockBackend *nand = blk_by_name("nand");
++    Chardev *ble;
 +    uint8_t *fuses;
 +
 +    if (machine->ram_size != ONYX_RAM_SIZE) {
@@ -344,7 +370,12 @@ index 0000000..40b6545
 +        qdev_prop_set_drive_err(DEVICE(&FSL_IMX6UL(soc)->gpmi), "drive", nand,
 +                                &error_fatal);
 +    }
++    ble = onyx_create_ble(ONYX_MACHINE(machine), FSL_IMX6UL(soc));
 +    qdev_realize_and_unref(soc, NULL, &error_fatal);
++    if (ble) {
++        qdev_connect_gpio_out(DEVICE(&FSL_IMX6UL(soc)->gpio[1]), 1,
++                              qemu_allocate_irq(bcm43341_bt_power, ble, 0));
++    }
 +    board = qdev_new(TYPE_FLINTSTONE_BOARD);
 +    object_property_add_child(OBJECT(machine), "board", OBJECT(board));
 +    qdev_realize_and_unref(board, NULL, &error_fatal);
@@ -456,9 +487,21 @@ index 0000000..40b6545
 +    ONYX_MACHINE(obj)->boot_rom = g_strdup(value);
 +}
 +
++static char *onyx_get_ble_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(ONYX_MACHINE(obj)->ble_netdev);
++}
++
++static void onyx_set_ble_netdev(Object *obj, const char *value, Error **errp)
++{
++    g_free(ONYX_MACHINE(obj)->ble_netdev);
++    ONYX_MACHINE(obj)->ble_netdev = g_strdup(value);
++}
++
 +static void onyx_finalize(Object *obj)
 +{
 +    g_free(ONYX_MACHINE(obj)->boot_rom);
++    g_free(ONYX_MACHINE(obj)->ble_netdev);
 +}
 +
 +static void onyx_machine_init(ObjectClass *klass, const void *data)
@@ -472,6 +515,8 @@ index 0000000..40b6545
 +                                   onyx_set_usb_boot);
 +    object_class_property_add_str(oc, "boot-rom", onyx_get_boot_rom,
 +                                  onyx_set_boot_rom);
++    object_class_property_add_str(oc, "ble-netdev", onyx_get_ble_netdev,
++                                  onyx_set_ble_netdev);
 +    mc->desc = "Nest Thermostat E (Onyx, i.MX6UL)";
 +    mc->init = onyx_init;
 +    mc->reset = onyx_reset;

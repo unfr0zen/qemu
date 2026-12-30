@@ -1,0 +1,452 @@
+From 45e66563224f004fb98fe218f9bedb97e2c998de Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:28 -0500
+Subject: [PATCH 06/13] hw/misc: nRF52 RADIO
+
+The state machine and packet timing of the transmitter and receiver.
+Nothing is on the air: transmitted packets go to the nrf52_radio_tx
+trace event, and the receiver hears no other station.
+---
+ MAINTAINERS           |   1 +
+ hw/misc/meson.build   |   1 +
+ hw/misc/nrf52_radio.c | 392 ++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/trace-events  |   3 +
+ 4 files changed, 397 insertions(+)
+ create mode 100644 hw/misc/nrf52_radio.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 01adb5b..910aa7e 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1295,6 +1295,7 @@ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/misc/nrf52_clock.c
+ F: hw/misc/nrf52_periph.c
++F: hw/misc/nrf52_radio.c
+ F: hw/nvram/nrf52_nvm.c
+ F: hw/timer/nrf52_timer.c
+ F: hw/watchdog/nrf52_wdt.c
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 226e649..2aad27c 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -155,6 +155,7 @@ system_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('nrf51_rng.c'))
+ system_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files(
+   'nrf52_clock.c',
+   'nrf52_periph.c',
++  'nrf52_radio.c',
+ ))
+ 
+ system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
+diff --git a/hw/misc/nrf52_radio.c b/hw/misc/nrf52_radio.c
+new file mode 100644
+index 0000000..fac44bc
+--- /dev/null
++++ b/hw/misc/nrf52_radio.c
+@@ -0,0 +1,392 @@
++/*
++ * nRF52 RADIO
++ *
++ * The state machine with its ramp-up and on-air timing. Transmitted packets
++ * go to the nrf52_radio_tx trace event, and those of Bluetooth LE at 1 Mbit/s
++ * to the radios on "netdev". The receiver never hears anything: a packet
++ * from another QEMU cannot arrive within the 150 us a link leaves for it.
++ *
++ * Reference: nRF52832 Product Specification, "RADIO - 2.4 GHz Radio"
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "exec/cpu-common.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/nrf52_periph.h"
++#include "hw/net/ble_air.h"
++#include "trace.h"
++
++enum {
++    TASK_TXEN, TASK_RXEN, TASK_START, TASK_STOP, TASK_DISABLE,
++    TASK_RSSISTART, TASK_RSSISTOP, TASK_BCSTART, TASK_BCSTOP,
++};
++
++enum {
++    EVENT_READY, EVENT_ADDRESS, EVENT_PAYLOAD, EVENT_END, EVENT_DISABLED,
++    EVENT_RSSIEND = 7, EVENT_BCMATCH = 10,
++};
++
++/* STATE */
++enum {
++    DISABLED, RXRU, RXIDLE, RX, RXDISABLE,
++    TXRU = 9, TXIDLE, TX, TXDISABLE,
++};
++
++#define PACKETPTR   0x504
++#define FREQUENCY   0x508
++#define TXPOWER     0x50c
++#define MODE        0x510
++#define PCNF0       0x514
++#define PCNF1       0x518
++#define BASE0       0x51c
++#define BASE1       0x520
++#define PREFIX0     0x524
++#define TXADDRESS   0x52c
++#define CRCCNF      0x534
++#define CRCPOLY     0x538
++#define CRCINIT     0x53c
++#define RSSISAMPLE  0x548
++#define STATE       0x550
++#define BCC         0x560
++#define MODECNF0    0x650
++#define POWER       0xffc
++
++#define MODE_BLE_1MBIT  3
++#define MODE_BLE_2MBIT  4
++#define BLE_CRCPOLY     0x65b
++
++#define RAMP_UP_NS      (140 * SCALE_US)
++#define RAMP_UP_FAST_NS (40 * SCALE_US)
++#define TX_DISABLE_NS   (6 * SCALE_US)
++
++/* S0, LENGTH, S1 and the payload */
++#define MAX_PACKET      (3 + 255)
++
++#define TYPE_NRF52_RADIO "nrf52-radio"
++OBJECT_DECLARE_SIMPLE_TYPE(NRF52RadioState, NRF52_RADIO)
++
++struct NRF52RadioState {
++    NRF52PeriphState parent_obj;
++
++    QEMUTimer timer;
++    QEMUTimer bitcount;
++    int64_t when;
++    unsigned int state;
++    /* The next event of the packet on air */
++    unsigned int phase;
++    unsigned int packet_len;
++    uint8_t packet[MAX_PACKET];
++
++    char *netdev;
++    BleAir *air;
++};
++
++static const NRF52Short radio_shorts[] = {
++    { BIT(0), EVENT_READY, TASK_START },
++    { BIT(1), EVENT_END, TASK_DISABLE },
++    { BIT(2), EVENT_DISABLED, TASK_TXEN },
++    { BIT(3), EVENT_DISABLED, TASK_RXEN },
++    { BIT(4), EVENT_ADDRESS, TASK_RSSISTART },
++    { BIT(5), EVENT_END, TASK_START },
++    { BIT(6), EVENT_ADDRESS, TASK_BCSTART },
++    { BIT(8), EVENT_DISABLED, TASK_RSSISTOP },
++    { }
++};
++
++static void radio_after(NRF52RadioState *s, int64_t ns)
++{
++    s->when = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns;
++    timer_mod_ns(&s->timer, s->when);
++}
++
++static int64_t radio_bits_ns(NRF52RadioState *s, unsigned int bits)
++{
++    bool fast = (NRF52_PERIPH(s)->regs[MODE / 4] & 0xf) == MODE_BLE_2MBIT;
++
++    return bits * (fast ? 500 : 1000);
++}
++
++/* On-air address: PREFIX, then the top BALEN bytes of BASE */
++static uint32_t radio_address(NRF52PeriphState *p)
++{
++    unsigned int n = p->regs[TXADDRESS / 4] & 7;
++    uint32_t base = p->regs[(n ? BASE1 : BASE0) / 4];
++    uint32_t prefix = extract32(p->regs[PREFIX0 / 4 + n / 4], n % 4 * 8, 8);
++
++    return prefix << 24 | base >> 8;
++}
++
++/* Fetch the packet from RAM and return its length in bits, CRC excluded */
++static unsigned int radio_load(NRF52RadioState *s)
++{
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++    uint32_t pcnf0 = p->regs[PCNF0 / 4];
++    uint32_t pcnf1 = p->regs[PCNF1 / 4];
++    unsigned int lflen = extract32(pcnf0, 0, 4);
++    unsigned int s0len = extract32(pcnf0, 8, 1);
++    unsigned int s1len = extract32(pcnf0, 16, 4);
++    unsigned int header = s0len + !!lflen + (s1len || extract32(pcnf0, 20, 1));
++    unsigned int payload = extract32(pcnf1, 8, 8);
++
++    cpu_physical_memory_read(p->regs[PACKETPTR / 4], s->packet, header);
++    if (lflen) {
++        payload += extract32(s->packet[s0len], 0, MIN(lflen, 8));
++    }
++    payload = MIN(payload, extract32(pcnf1, 0, 8));
++    cpu_physical_memory_read(p->regs[PACKETPTR / 4] + header,
++                             s->packet + header, payload);
++    s->packet_len = header + payload;
++    return s0len * 8 + lflen + s1len + payload * 8;
++}
++
++/*
++ * Send the packet to the other radios. In RAM a Bluetooth LE header is S0,
++ * LENGTH and S1, one byte each; on air the last two share a byte.
++ */
++static void radio_send(NRF52RadioState *s)
++{
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++    uint32_t pcnf0 = p->regs[PCNF0 / 4];
++    unsigned int mhz = p->regs[FREQUENCY / 4] & 0x7f;
++    unsigned int lflen = extract32(pcnf0, 0, 4);
++    unsigned int s1len = extract32(pcnf0, 16, 4);
++    unsigned int header = s1len || extract32(pcnf0, 20, 1) ? 3 : 2;
++    uint8_t pdu[BLE_PDU_MAX];
++
++    if (!s->air || (p->regs[MODE / 4] & 0xf) != MODE_BLE_1MBIT ||
++        !extract32(pcnf0, 8, 1) || lflen + s1len != 8 ||
++        (p->regs[CRCCNF / 4] & 3) != 3 ||
++        (p->regs[CRCPOLY / 4] & 0xffffff) != BLE_CRCPOLY ||
++        mhz < 2 || mhz > 80 || mhz % 2) {
++        return;
++    }
++    pdu[0] = s->packet[0];
++    pdu[1] = extract32(s->packet[1], 0, lflen);
++    if (s1len) {
++        pdu[1] |= s->packet[2] << lflen;
++    }
++    memcpy(pdu + 2, s->packet + header, s->packet_len - header);
++    ble_air_send(s->air, mhz / 2 - 1, p->regs[TXPOWER / 4], radio_address(p),
++                 p->regs[CRCINIT / 4], pdu, s->packet_len - header + 2);
++}
++
++static void radio_transmit(NRF52RadioState *s)
++{
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++    int64_t late = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->when;
++    unsigned int bits;
++
++    switch (s->phase) {
++    case EVENT_ADDRESS:
++        bits = radio_load(s);
++        s->phase = EVENT_PAYLOAD;
++        radio_after(s, radio_bits_ns(s, bits) - late);
++        nrf52_event(p, EVENT_ADDRESS);
++        break;
++    case EVENT_PAYLOAD:
++        s->phase = EVENT_END;
++        radio_after(s, radio_bits_ns(s, (p->regs[CRCCNF / 4] & 3) * 8) - late);
++        nrf52_event(p, EVENT_PAYLOAD);
++        break;
++    case EVENT_END:
++        if (trace_event_get_state_backends(TRACE_NRF52_RADIO_TX)) {
++            g_autoptr(GString) hex = g_string_new(NULL);
++
++            for (unsigned int i = 0; i < s->packet_len; i++) {
++                g_string_append_printf(hex, "%02x", s->packet[i]);
++            }
++            trace_nrf52_radio_tx(2400 + (p->regs[FREQUENCY / 4] & 0x7f),
++                                 (int8_t)p->regs[TXPOWER / 4],
++                                 radio_address(p), hex->str);
++        }
++        radio_send(s);
++        s->state = TXIDLE;
++        nrf52_event(p, EVENT_END);
++        break;
++    }
++}
++
++static void radio_expire(void *opaque)
++{
++    NRF52RadioState *s = opaque;
++    NRF52PeriphState *p = NRF52_PERIPH(s);
++
++    switch (s->state) {
++    case RXRU:
++    case TXRU:
++        s->state++;
++        nrf52_event(p, EVENT_READY);
++        break;
++    case TX:
++        radio_transmit(s);
++        break;
++    case RXDISABLE:
++    case TXDISABLE:
++        s->state = DISABLED;
++        nrf52_event(p, EVENT_DISABLED);
++        break;
++    }
++}
++
++static void radio_bitcount(void *opaque)
++{
++    nrf52_event(opaque, EVENT_BCMATCH);
++}
++
++static void radio_task(NRF52PeriphState *p, unsigned int task)
++{
++    NRF52RadioState *s = NRF52_RADIO(p);
++    bool two_bytes;
++
++    switch (task) {
++    case TASK_TXEN:
++    case TASK_RXEN:
++        if (s->state != DISABLED) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "nrf52-radio: enabled in state %u\n", s->state);
++            break;
++        }
++        s->state = task == TASK_TXEN ? TXRU : RXRU;
++        radio_after(s, p->regs[MODECNF0 / 4] & 1 ? RAMP_UP_FAST_NS :
++                       RAMP_UP_NS);
++        break;
++    case TASK_START:
++        if (s->state == RXIDLE) {
++            s->state = RX;
++        } else if (s->state == TXIDLE) {
++            s->state = TX;
++            s->phase = EVENT_ADDRESS;
++            /* Preamble (two bytes at 2 Mbit/s), base address, prefix */
++            two_bytes = (p->regs[MODE / 4] & 0xf) == MODE_BLE_2MBIT;
++            radio_after(s, radio_bits_ns(s, 8 *
++                        (2 + two_bytes + extract32(p->regs[PCNF1 / 4],
++                                                   16, 3))));
++        }
++        break;
++    case TASK_STOP:
++        if (s->state == RX || s->state == TX) {
++            s->state--;
++            timer_del(&s->timer);
++        }
++        break;
++    case TASK_DISABLE:
++        timer_del(&s->bitcount);
++        if (s->state >= TXRU) {
++            s->state = TXDISABLE;
++            radio_after(s, TX_DISABLE_NS);
++        } else {
++            s->state = RXDISABLE;
++            radio_after(s, 0);
++        }
++        break;
++    case TASK_RSSISTART:
++        /* The noise floor */
++        p->regs[RSSISAMPLE / 4] = 100;
++        nrf52_event(p, EVENT_RSSIEND);
++        break;
++    case TASK_RSSISTOP:
++        break;
++    case TASK_BCSTART:
++        timer_mod_ns(&s->bitcount, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                     radio_bits_ns(s, p->regs[BCC / 4]));
++        break;
++    case TASK_BCSTOP:
++        timer_del(&s->bitcount);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "nrf52-radio: task 0x%03x\n", task * 4);
++        break;
++    }
++}
++
++static void radio_stop_all(NRF52RadioState *s)
++{
++    timer_del(&s->timer);
++    timer_del(&s->bitcount);
++    s->state = DISABLED;
++    NRF52_PERIPH(s)->regs[POWER / 4] = 1;
++}
++
++static uint32_t radio_read(NRF52PeriphState *p, hwaddr reg)
++{
++    return reg == STATE ? NRF52_RADIO(p)->state : p->regs[reg / 4];
++}
++
++static void radio_write(NRF52PeriphState *p, hwaddr reg, uint32_t value)
++{
++    if (reg == POWER && !(value & 1)) {
++        /* Powering the radio down resets its registers */
++        p->events = 0;
++        p->inten = 0;
++        memset(p->regs, 0, sizeof(p->regs));
++        radio_stop_all(NRF52_RADIO(p));
++        p->regs[POWER / 4] = 0;
++    } else if (reg != STATE) {
++        p->regs[reg / 4] = value;
++    }
++}
++
++static void radio_reset_hold(Object *obj, ResetType type)
++{
++    NRF52_PERIPH_GET_CLASS(obj)->parent_phases.hold(obj, type);
++    radio_stop_all(NRF52_RADIO(obj));
++}
++
++static void radio_realize(DeviceState *dev, Error **errp)
++{
++    NRF52RadioState *s = NRF52_RADIO(dev);
++
++    if (s->netdev) {
++        s->air = ble_air_join(s->netdev, TYPE_NRF52_RADIO, NULL, NULL, errp);
++        if (!s->air) {
++            return;
++        }
++    }
++    NRF52_PERIPH_GET_CLASS(dev)->parent_realize(dev, errp);
++}
++
++static const Property radio_properties[] = {
++    DEFINE_PROP_STRING("netdev", NRF52RadioState, netdev),
++};
++
++static void radio_init(Object *obj)
++{
++    NRF52RadioState *s = NRF52_RADIO(obj);
++
++    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, radio_expire, s);
++    timer_init_ns(&s->bitcount, QEMU_CLOCK_VIRTUAL, radio_bitcount, s);
++}
++
++static void radio_class_init(ObjectClass *klass, const void *data)
++{
++    NRF52PeriphClass *k = NRF52_PERIPH_CLASS(klass);
++
++    DEVICE_CLASS(klass)->desc = "nRF52 2.4 GHz radio";
++    device_class_set_parent_realize(DEVICE_CLASS(klass), radio_realize,
++                                    &k->parent_realize);
++    device_class_set_props(DEVICE_CLASS(klass), radio_properties);
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
++                                       radio_reset_hold, NULL,
++                                       &k->parent_phases);
++    k->shorts = radio_shorts;
++    k->task = radio_task;
++    k->read = radio_read;
++    k->write = radio_write;
++}
++
++static const TypeInfo nrf52_radio_types[] = {
++    {
++        .name = TYPE_NRF52_RADIO,
++        .parent = TYPE_NRF52_PERIPH,
++        .instance_size = sizeof(NRF52RadioState),
++        .instance_init = radio_init,
++        .class_init = radio_class_init,
++    },
++};
++
++DEFINE_TYPES(nrf52_radio_types)
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index a5a84e6..054c24a 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -421,3 +421,6 @@ iommu_testdev_dma_armed(bool armed) "armed=%d"
+ # nrf52_periph.c
+ nrf52_task(const char *type, unsigned id, unsigned offset) "%s id %u task 0x%03x"
+ nrf52_event(const char *type, unsigned id, unsigned offset) "%s id %u event 0x%03x"
++
++# nrf52_radio.c
++nrf52_radio_tx(unsigned mhz, int dbm, uint32_t address, const char *packet) "%u MHz %d dBm address 0x%08x packet %s"
+-- 
+2.54.0 (Apple Git-157)
+

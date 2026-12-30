@@ -1,7 +1,7 @@
-From 88874a1a9c873157dd083fde6ea82012aefbbc7e Mon Sep 17 00:00:00 2001
+From b1042c0660b176bca4c49516b66dff67af5ee7d9 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 06/21] hw/gpio: imx_gpio: read back driven outputs and the
+Subject: [PATCH 06/23] hw/gpio: imx_gpio: read back driven outputs and the
  RT1061 banks
 
 PSR reads back the level of pins driven as outputs. For the RT1061,

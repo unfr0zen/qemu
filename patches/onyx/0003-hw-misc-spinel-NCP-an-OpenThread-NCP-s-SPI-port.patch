@@ -1,7 +1,7 @@
-From 598d61ee07430b8ee62b9bd9b119e7113bee3d24 Mon Sep 17 00:00:00 2001
+From fabaa662d8d5cabaec8f3cc16eb9cf9c990bd330 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 3/8] hw/misc: spinel NCP, an OpenThread NCP's SPI port
+Subject: [PATCH 3/9] hw/misc: spinel NCP, an OpenThread NCP's SPI port
 
 An OpenThread NCP's SPI port: the SPI headers here, the spinel
 application behind a chardev.
@@ -27,10 +27,10 @@ index 8c30b4c..5278dd1 100644
 +    bool
 +    depends on SSI
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 66e5193..26671f0 100644
+index 36f0387..39ae173 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -173,6 +173,7 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+@@ -179,6 +179,7 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
  # HPPA devices
  system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
  system_ss.add(when: 'CONFIG_EM35X_NCP', if_true: files('em35x_ncp.c'))

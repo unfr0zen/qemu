@@ -1,0 +1,192 @@
+From cf110b3529a48e6ea9e36be4b154071e3d998bd0 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:47:29 -0500
+Subject: [PATCH 13/13] hw/arm: kr1 machine
+
+The Nest Temperature Sensor, booted from a dump of its flash.
+---
+ MAINTAINERS        |   1 +
+ hw/arm/Kconfig     |   7 +++
+ hw/arm/kr1.c       | 127 +++++++++++++++++++++++++++++++++++++++++++++
+ hw/arm/meson.build |   1 +
+ 4 files changed, 136 insertions(+)
+ create mode 100644 hw/arm/kr1.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index fd83b3c..d237e77 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1294,6 +1294,7 @@ Nest Temperature Sensor / nRF52832
+ L: qemu-arm@nongnu.org
+ S: Orphan
+ F: hw/adc/nrf52_saadc.c
++F: hw/arm/kr1.c
+ F: hw/arm/nrf52832_soc.c
+ F: hw/gpio/nrf52_gpio.c
+ F: hw/i2c/nrf52_twi.c
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 1dd4079..2f92603 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -700,6 +700,13 @@ config NRF51_SOC
+     select ARM_V7M
+     select UNIMP
+ 
++config KR1
++    bool
++    default y
++    depends on TCG && ARM
++    select NRF52832_SOC
++    select TMP112
++
+ config NRF52832_SOC
+     bool
+     select ARM_V7M
+diff --git a/hw/arm/kr1.c b/hw/arm/kr1.c
+new file mode 100644
+index 0000000..edd0882
+--- /dev/null
++++ b/hw/arm/kr1.c
+@@ -0,0 +1,127 @@
++/*
++ * Nest Temperature Sensor (KR1, "Kryptonite")
++ *
++ * An nRF52832 that reads a TMP112 and advertises the temperature over
++ * Bluetooth LE. It boots from a dump of the whole flash given with
++ * -drive if=mtd: the MBR, the S132 SoftDevice, the application, the settings
++ * that identify the unit, and the bootloader. The machine's "ble-netdev" is
++ * the netdev its radio transmits on.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/arm/nrf52832_soc.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "system/blockdev.h"
++#include "system/qtest.h"
++#include "system/system.h"
++
++#define TYPE_KR1_MACHINE MACHINE_TYPE_NAME("kr1")
++OBJECT_DECLARE_SIMPLE_TYPE(KR1MachineState, KR1_MACHINE)
++
++struct KR1MachineState {
++    MachineState parent_obj;
++
++    char *ble_netdev;
++};
++
++#define BOOTLOADER_ADDR 0x78000
++#define MBR_PARAMS_ADDR 0x7e000
++#define RESET_PIN       21
++
++#define TMP112_ADDR     0x49
++
++/* The battery reaches AIN0 through a 316k/110k divider */
++#define BATTERY_MV      3000
++#define BATTERY_AIN_MV  (BATTERY_MV * 110 / 426)
++
++static void kr1_init(MachineState *machine)
++{
++    DeviceState *soc = qdev_new(TYPE_NRF52832_SOC);
++    NRF52832State *s = NRF52832_SOC(soc);
++    NRF52NVMState *nvm = nrf52832_nvm(s);
++    DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
++    I2CSlave *tmp112;
++
++    if (dinfo) {
++        qdev_prop_set_drive(soc, "drive", blk_by_legacy_dinfo(dinfo));
++    } else if (!qtest_enabled()) {
++        error_setg(&error_fatal, "kr1 boots from a 512 KiB flash dump: "
++                   "-drive if=mtd,format=raw,file=FILE");
++    }
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    qdev_prop_set_chr(soc, "serial0", serial_hd(0));
++    if (KR1_MACHINE(machine)->ble_netdev) {
++        qdev_prop_set_string(nrf52832_radio(s), "netdev",
++                             KR1_MACHINE(machine)->ble_netdev);
++    }
++    qdev_prop_set_uint32(nrf52832_saadc(s), "vdd-mv", BATTERY_MV);
++    qdev_prop_set_uint32(nrf52832_saadc(s), "ain0-mv", BATTERY_AIN_MV);
++
++    /* UICR is outside the flash dump: program it as the factory does */
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_NRFFW0, BOOTLOADER_ADDR);
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_NRFFW1, MBR_PARAMS_ADDR);
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_PSELRESET0, RESET_PIN);
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_PSELRESET1, RESET_PIN);
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_APPROTECT, 0xffffff00);
++    nrf52_nvm_set_uicr(nvm, NRF52_UICR_NFCPINS, 0xfffffffe);
++
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(soc), &error_fatal);
++
++    /* Its "temperature" property is the room, in millidegrees Celsius */
++    tmp112 = i2c_slave_new("tmp112", TMP112_ADDR);
++    object_property_add_child(OBJECT(machine), "tmp112", OBJECT(tmp112));
++    i2c_slave_realize_and_unref(tmp112, nrf52832_i2c(s, 0), &error_fatal);
++
++    armv7m_load_kernel(ARM_CPU(first_cpu), NULL, 0, NRF52_FLASH_SIZE);
++}
++
++static char *kr1_get_ble_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(KR1_MACHINE(obj)->ble_netdev);
++}
++
++static void kr1_set_ble_netdev(Object *obj, const char *value, Error **errp)
++{
++    g_free(KR1_MACHINE(obj)->ble_netdev);
++    KR1_MACHINE(obj)->ble_netdev = g_strdup(value);
++}
++
++static void kr1_finalize(Object *obj)
++{
++    g_free(KR1_MACHINE(obj)->ble_netdev);
++}
++
++static void kr1_machine_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    object_class_property_add_str(oc, "ble-netdev", kr1_get_ble_netdev,
++                                  kr1_set_ble_netdev);
++    mc->desc = "Nest Temperature Sensor (nRF52832, Cortex-M4)";
++    mc->init = kr1_init;
++    mc->max_cpus = 1;
++    mc->block_default_type = IF_MTD;
++    mc->no_cdrom = true;
++    mc->no_floppy = true;
++    mc->no_parallel = true;
++}
++
++static const TypeInfo kr1_types[] = {
++    {
++        .name = TYPE_KR1_MACHINE,
++        .parent = TYPE_MACHINE,
++        .instance_size = sizeof(KR1MachineState),
++        .instance_finalize = kr1_finalize,
++        .class_init = kr1_machine_class_init,
++        .interfaces = arm_machine_interfaces,
++    },
++};
++
++DEFINE_TYPES(kr1_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 858c0f8..81b3061 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -45,6 +45,7 @@ arm_common_ss.add(when: 'CONFIG_J49', if_true: files('j49.c', 'j49_board.c'))
+ arm_common_ss.add(when: 'CONFIG_FLINTSTONE', if_true: files('flintstone.c'))
+ arm_common_ss.add(when: 'CONFIG_NEST_BOARD', if_true: files('flintstone_board.c'))
+ arm_common_ss.add(when: 'CONFIG_NRF52832_SOC', if_true: files('nrf52832_soc.c'))
++arm_common_ss.add(when: 'CONFIG_KR1', if_true: files('kr1.c'))
+ arm_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed.c',
+   'aspeed_soc_common.c',
+-- 
+2.54.0 (Apple Git-157)
+

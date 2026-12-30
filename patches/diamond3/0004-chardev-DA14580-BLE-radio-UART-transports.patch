@@ -1,4 +1,4 @@
-From ecb2ae588a92e07b0f9fbbbc9ee91a418ee6241b Mon Sep 17 00:00:00 2001
+From 1212dc5e4852f6a34781daf17ef9eb3beada69dd Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 4/6] chardev: DA14580 BLE radio UART transports
@@ -6,19 +6,19 @@ Subject: [PATCH 4/6] chardev: DA14580 BLE radio UART transports
 A chardev that plays the diamond3's DA14580 firmware over its UART
 transports, including paired Nest temperature sensors.
 ---
- chardev/char-da14580.c         | 864 +++++++++++++++++++++++++++++++++
- chardev/meson.build            |   3 +-
- include/chardev/char-da14580.h |   7 +
- 3 files changed, 873 insertions(+), 1 deletion(-)
+ chardev/char-da14580.c         | 1058 ++++++++++++++++++++++++++++++++
+ chardev/meson.build            |    3 +-
+ include/chardev/char-da14580.h |    7 +
+ 3 files changed, 1067 insertions(+), 1 deletion(-)
  create mode 100644 chardev/char-da14580.c
  create mode 100644 include/chardev/char-da14580.h
 
 diff --git a/chardev/char-da14580.c b/chardev/char-da14580.c
 new file mode 100644
-index 0000000..522bb98
+index 0000000..8446b44
 --- /dev/null
 +++ b/chardev/char-da14580.c
-@@ -0,0 +1,864 @@
+@@ -0,0 +1,1058 @@
 +/*
 + * Diamond3 DA14580 UART boot ROM and external-processor transport.
 + * SPDX-License-Identifier: GPL-2.0-or-later
@@ -31,6 +31,7 @@ index 0000000..522bb98
 +#include "crypto/aes.h"
 +#include "chardev/char-da14580.h"
 +#include "hw/core/irq.h"
++#include "hw/net/ble_air.h"
 +#include "qapi/error.h"
 +#include "qapi/visitor.h"
 +#include "qemu/bswap.h"
@@ -43,6 +44,17 @@ index 0000000..522bb98
 +OBJECT_DECLARE_SIMPLE_TYPE(DA14580State, DA14580)
 +#define DA_PACKET_MAX 4096
 +#define DA_QUEUE_MAX 16384
++
++/*
++ * Nest's scan is passive, 10.24 s on each channel, in windows that repeat.
++ * The reports of a window wait for its end, and further ones are lost.
++ */
++#define NEST_SCAN_INTERVAL_MS   10240
++#define NEST_REPORTS            12
++/* An advertising report padded to 31 data bytes, then the RSSI */
++#define NEST_REPORT_SIZE        (BLE_REPORT_MAX + 1)
++#define NEST_CENTRAL_SIZE       21
++#define NEST_SENSORS            6
 +
 +enum { DA_SOH, DA_LEN_LO, DA_LEN_HI, DA_IMAGE, DA_ACK, DA_RUNNING };
 +
@@ -63,6 +75,18 @@ index 0000000..522bb98
 +    uint8_t scan_operation, adv_operation;
 +    uint16_t gtl_host;
 +    int64_t next_report, rom_ready_ms;
++
++    char *netdev;
++    BleAir *air;
++    QEMUTimer *window_timer;
++    bool window_open;
++    int64_t window_start;
++    uint32_t scan_window_ms, scan_period_ms;
++    uint8_t central[NEST_CENTRAL_SIZE];
++    uint16_t sensors[NEST_SENSORS];
++    unsigned sensor_count;
++    uint8_t reports[NEST_REPORTS][NEST_REPORT_SIZE];
++    unsigned report_count;
 +};
 +
 +static const uint8_t da_address[6] = { 0x80, 0x45, 0x01, 0, 0, 2 };
@@ -133,6 +157,137 @@ index 0000000..522bb98
 +    da_gtl(s, 0x0d00, s->gtl_host, 0x000d, data, sizeof(data));
 +}
 +
++/* Nest's application, rather than the chip's plain GTL, is running */
++static bool da_nest(DA14580State *s)
++{
++    return s->temperature_sensors || s->air;
++}
++
++static void da_nest_advertisement(DA14580State *s, const uint8_t *report)
++{
++    uint8_t packet[2 + NEST_REPORT_SIZE] = { 0x11 };
++
++    memcpy(packet + 2, report, NEST_REPORT_SIZE);
++    da_gtl(s, 0xc801, 0x3f, 0x32, packet, sizeof(packet));
++}
++
++/* Open or close the scan window, and arrange for the opposite to follow */
++static void da_nest_window(DA14580State *s, bool open)
++{
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++    timer_del(s->window_timer);
++    s->window_open = open && s->scan_window_ms;
++    s->window_start = now;
++    if (!s->window_open) {
++        for (unsigned i = 0; i < s->report_count; i++) {
++            da_nest_advertisement(s, s->reports[i]);
++        }
++        s->report_count = 0;
++    }
++    if (s->scanning && s->scan_window_ms &&
++        s->scan_window_ms != s->scan_period_ms) {
++        timer_mod(s->window_timer, now + (open ? s->scan_window_ms :
++                  s->scan_period_ms - s->scan_window_ms));
++    }
++}
++
++static void da_nest_window_expired(void *opaque)
++{
++    DA14580State *s = opaque;
++
++    da_nest_window(s, !s->window_open);
++}
++
++/*
++ * The configuration of the central role: at 5 a word whose bit 0 enables the
++ * weakest RSSI at 9, at 10 the number of services, at 11 whether to ignore
++ * service data, at 12 the services, one word each.
++ */
++static bool da_nest_service(DA14580State *s, uint16_t uuid)
++{
++    for (unsigned i = 0; i < MIN(s->central[10], 2); i++) {
++        if (ldl_le_p(s->central + 12 + 4 * i) == uuid) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Nest's application reports advertisements that name the services it looks
++ * for and carry the service data of a sensor in its filter.
++ */
++static bool da_nest_wanted(DA14580State *s, const uint8_t *report,
++                           int8_t rssi)
++{
++    const uint8_t *data = report + BLE_REPORT_HEADER;
++    unsigned len = report[BLE_REPORT_HEADER - 1];
++    unsigned services = 0;
++    bool wanted = false, sensor = false;
++
++    if ((s->central[5] & 1) && rssi < (int8_t)s->central[9]) {
++        return false;
++    }
++    if (report[0] != 0 && report[0] != 3 && report[0] != 4) {
++        return false;
++    }
++    for (unsigned at = 0; at + 1 < len; at += data[at] + 1) {
++        const uint8_t *field = data + at;
++        unsigned size = field[0];
++
++        if (!size || at + size >= len) {
++            break;
++        }
++        if (field[1] == 2) { /* incomplete list of 16-bit services */
++            for (unsigned i = 2; i < size; i += 2) {
++                services += da_nest_service(s, lduw_le_p(field + i));
++            }
++            wanted |= services && services == s->central[10];
++        } else if (field[1] == 0x16 && size >= 3) { /* service data */
++            wanted |= !s->central[11] &&
++                      da_nest_service(s, lduw_le_p(field + 2));
++            for (unsigned i = 0; i < s->sensor_count; i++) {
++                sensor |= size > 8 && field[5] == 3 &&
++                          lduw_le_p(field + 6) == s->sensors[i];
++            }
++        }
++    }
++    return wanted && sensor;
++}
++
++static void da_nest_receive(void *opaque, unsigned channel, int8_t rssi,
++                            const uint8_t *pdu, unsigned len)
++{
++    DA14580State *s = opaque;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++    uint8_t report[NEST_REPORT_SIZE] = { 0 };
++
++    if (!s->window_open || !ble_adv_report(pdu, len, report) ||
++        channel != ble_scan_channel(now - s->window_start,
++                                    NEST_SCAN_INTERVAL_MS,
++                                    NEST_SCAN_INTERVAL_MS) ||
++        !da_nest_wanted(s, report, rssi)) {
++        return;
++    }
++    report[NEST_REPORT_SIZE - 1] = rssi;
++    if (s->scan_window_ms == s->scan_period_ms) {
++        da_nest_advertisement(s, report);
++    } else if (s->report_count < NEST_REPORTS) {
++        memcpy(s->reports[s->report_count++], report, sizeof(report));
++    }
++}
++
++static void da_nest_reset(DA14580State *s)
++{
++    timer_del(s->window_timer);
++    s->window_open = false;
++    s->sensor_count = s->report_count = 0;
++    s->scan_window_ms = 10000;
++    s->scan_period_ms = 60000;
++    memset(s->central, 0, sizeof(s->central));
++}
++
 +/* Nest's application uses a single GTL message with a 16-bit opcode. */
 +static void da_nest_command(DA14580State *s, const uint8_t *p, unsigned len)
 +{
@@ -146,6 +301,9 @@ index 0000000..522bb98
 +    case 1: /* configure central */
 +    case 2: /* configure peripheral */
 +        s->nest_central = p[0] == 1;
++        if (s->nest_central) {
++            memcpy(s->central, p + 2, MIN(len - 2, sizeof(s->central)));
++        }
 +        reply[0] = 4;
 +        reply[2] = !s->nest_central;
 +        reply[3] = 1;
@@ -154,6 +312,7 @@ index 0000000..522bb98
 +    case 9: /* activate */
 +    case 10: /* deactivate */
 +        s->scanning = p[0] == 9 && s->nest_central;
++        da_nest_window(s, s->scanning);
 +        reply[0] = p[0] + 2;
 +        reply[2] = 1;
 +        break;
@@ -163,15 +322,24 @@ index 0000000..522bb98
 +    case 0x3c: /* sensor filter: count, then little-endian short IDs */
 +        if (len >= 3 && len >= 3 + 2 * p[2]) {
 +            s->nest_filter = 0;
-+            for (unsigned i = 0; i < p[2]; i++) {
++            s->sensor_count = MIN(p[2], NEST_SENSORS);
++            for (unsigned i = 0; i < s->sensor_count; i++) {
 +                unsigned id = lduw_le_p(p + 3 + 2 * i);
++                s->sensors[i] = id;
 +                if (id == 1 || id == 2) {
 +                    s->nest_filter |= 1 << (id - 1);
 +                }
 +            }
 +        }
 +        return;
-+    case 0x3d: /* scan parameters */
++    case 0x3d: /* scan window in milliseconds, period in seconds */
++        if (len >= 6 && lduw_le_p(p + 4) * 1000 >= lduw_le_p(p + 2)) {
++            s->scan_window_ms = lduw_le_p(p + 2);
++            s->scan_period_ms = lduw_le_p(p + 4) * 1000;
++            if (s->scanning) {
++                da_nest_window(s, true);
++            }
++        }
 +        return;
 +    default:
 +        reply[0] = 0x29;
@@ -235,7 +403,7 @@ index 0000000..522bb98
 +    uint8_t operation = len ? s->rx[9] : 0;
 +
 +    s->gtl_host = lduw_le_p(s->rx + 5);
-+    if (s->temperature_sensors && id == 0xc801 && dst == 0x32 &&
++    if (da_nest(s) && id == 0xc801 && dst == 0x32 &&
 +        s->gtl_host == 0x3f) {
 +        da_nest_command(s, s->rx + 9, len);
 +        return;
@@ -688,7 +856,7 @@ index 0000000..522bb98
 +            break;
 +        case DA_ACK:
 +            s->boot_state = byte == 6 ? DA_RUNNING : DA_SOH;
-+            if (byte == 6 && !s->hci && !s->temperature_sensors) {
++            if (byte == 6 && !s->hci && !da_nest(s)) {
 +                da_gtl(s, 0x0d01, 0x0010, 0x000d, NULL, 0);
 +            } else if (byte != 6) {
 +                da_schedule(s, 1);
@@ -773,7 +941,8 @@ index 0000000..522bb98
 +    s->nest_filter = 0;
 +    /* The Nest loader holds TX low for 250 ms on release from reset. */
 +    s->rom_ready_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
-+                      (s->temperature_sensors ? 300 : 0);
++                      (da_nest(s) ? 300 : 0);
++    da_nest_reset(s);
 +    s->scanning = s->advertising = s->connected = false;
 +    s->boot_state = s->hci ? DA_RUNNING : DA_SOH;
 +    if (s->reset) {
@@ -831,11 +1000,34 @@ index 0000000..522bb98
 +    DA14580(obj)->temperature_sensors = value;
 +}
 +
++static char *da_get_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(DA14580(obj)->netdev);
++}
++
++static void da_set_netdev(Object *obj, const char *value, Error **errp)
++{
++    DA14580State *s = DA14580(obj);
++
++    if (s->air) {
++        error_setg(errp, "the radio is already on netdev '%s'", s->netdev);
++        return;
++    }
++    s->air = ble_air_join(value, TYPE_DA14580, da_nest_receive, s, errp);
++    if (s->air) {
++        s->netdev = g_strdup(value);
++    }
++}
++
 +static void da_init(Object *obj)
 +{
 +    DA14580State *s = DA14580(obj);
 +
 +    s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, da_tick, s);
++    s->window_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, da_nest_window_expired,
++                                   s);
++    da_nest_reset(s);
++    object_property_add_str(obj, "netdev", da_get_netdev, da_set_netdev);
 +    object_property_add_bool(obj, "hci-test-firmware", da_get_hci, da_set_hci);
 +    object_property_add_bool(obj, "temperature-sensors", da_get_sensors,
 +                             da_set_sensors);
@@ -850,6 +1042,8 @@ index 0000000..522bb98
 +
 +    qemu_unregister_reset(da_system_reset, s);
 +    timer_free(s->timer);
++    timer_free(s->window_timer);
++    g_free(s->netdev);
 +}
 +
 +static bool da_open(Chardev *chr, ChardevBackend *backend, Error **errp)

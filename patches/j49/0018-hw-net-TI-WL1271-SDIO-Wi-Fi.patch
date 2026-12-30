@@ -1,4 +1,4 @@
-From ec44a79d3de3e8c868a207b7b8c3f0624098963c Mon Sep 17 00:00:00 2001
+From 90b98870859900fd57b01c2cec69fa8ad34c932b Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 18/20] hw/net: TI WL1271 SDIO Wi-Fi
@@ -30,12 +30,12 @@ index 87e19af..96a2cbf 100644
      bool
  
 diff --git a/hw/net/meson.build b/hw/net/meson.build
-index a8b280d..9d9cd4c 100644
+index f8929c4..532ef58 100644
 --- a/hw/net/meson.build
 +++ b/hw/net/meson.build
-@@ -19,6 +19,7 @@ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
- 
+@@ -20,6 +20,7 @@ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
  system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(files('ble_air.c'))
  system_ss.add(when: 'CONFIG_BCM43341', if_true: files('bcm43341.c'))
 +system_ss.add(when: 'CONFIG_WL1271', if_true: files('wl1271.c'))
  system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))

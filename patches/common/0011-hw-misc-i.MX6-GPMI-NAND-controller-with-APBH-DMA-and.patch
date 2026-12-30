@@ -1,7 +1,7 @@
-From 36d6f815e65fb58b81b4fc14f581d36084d8b2a3 Mon Sep 17 00:00:00 2001
+From 2bac517c7f8ae0bd5c3aabca35ab71a3a19a3e5a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
-Subject: [PATCH 11/21] hw/misc: i.MX6 GPMI NAND controller with APBH DMA and
+Subject: [PATCH 11/23] hw/misc: i.MX6 GPMI NAND controller with APBH DMA and
  BCH
 
 The GPMI NAND controller with its APBH DMA chains and BCH ECC engine,
