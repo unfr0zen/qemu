@@ -28,6 +28,10 @@ decrypts them. The sensor needs a native build of QEMU.
 - Every start clears the count of short power-ups in the copy, so the sensor
   never starts in its [update mode](#beacons).
 
+With `--ui`, the page shows the sensor below the thermostat for as long as it
+runs, with a ring spreading out for each packet its radio sends: three per
+beacon, one on each advertising channel.
+
 The room temperature is a property of the TMP112, in millidegrees Celsius.
 Set it in the sensor's monitor, a unix socket whose path `run.sh` prints:
 

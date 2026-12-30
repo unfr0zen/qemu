@@ -4,8 +4,8 @@ Date: Wed, 30 Dec 2026 15:47:28 -0500
 Subject: [PATCH 06/13] hw/misc: nRF52 RADIO
 
 The state machine and packet timing of the transmitter and receiver.
-Nothing is on the air: transmitted packets go to the nrf52_radio_tx
-trace event, and the receiver hears no other station.
+Transmitted packets go to the nrf52_radio_tx trace event, and those of
+Bluetooth LE to the machine's netdev. The receiver hears no other station.
 ---
  MAINTAINERS           |   1 +
  hw/misc/meson.build   |   1 +

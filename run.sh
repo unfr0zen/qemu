@@ -476,6 +476,7 @@ if [ "$machine" = onyx ]; then
         [ -n "$ssh_port" ] && set -- --publish "$ssh_port" "$@"
     fi
     [ "$ui" = 1 ] && set -- --ui "$@"
+    [ -n "$kr1" ] && set -- --sensor "$air/ui" "$@"
     [ "$opentherm" = 1 ] && set -- --opentherm "$@"
     exec python3 "$script_path/boards/onyx/launch.py" \
         --qemu "$QEMU" --nand "$NAND" --snapshot "$NAND_SNAP" \
@@ -550,6 +551,8 @@ if [ -n "$stock_image" ]; then
 elif [ "$provision" = 1 ]; then
     run_provision || echo "provision: booting the unit as it is" >&2
 fi
+
+[ -n "$kr1" ] && start_kr1
 
 # The board around the SoC, as a web page (--ui): the round display, the
 # rotating wheel and the button, plus the console. Every part of it is a
@@ -676,6 +679,7 @@ $FS_QEMU_ARGS $SERIAL_ARGS $BOARD_ARGS \
         --name "Nest $machine" \
         --backplate "tcp:127.0.0.1:$bpctl_port" \
         $([ "$zigbee" = 1 ] && echo --zigbee "tcp:127.0.0.1:$zbctl_port") \
+        ${kr1:+--sensor "$air/ui"} \
         $FS_UI_ARGS \
         --parent $$ --cleanup "$ui_dir" < "$ui_stdin" &
     if [ "$opentherm" = 1 ]; then
@@ -737,8 +741,6 @@ if [ "$host_gpu" = auto ]; then
     fi
 fi
 [ "$host_gpu" = 1 ] && set -- -global vivante-gc.host-gpu=on "$@"
-
-[ -n "$kr1" ] && start_kr1
 
 # With --ui on a terminal the terminal is ui.py's; QEMU keeps off it.
 [ "$keyboard" = 1 ] && exec < /dev/null

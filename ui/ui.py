@@ -86,12 +86,14 @@ class Board:
         self.lock = threading.Lock()
         self.pins = {}
         self.linked = False
+        self.sensor = False
         self.sock = None
         self.listeners = []
 
     def snapshot(self):
         with self.lock:
-            return {"linked": self.linked, "pins": dict(self.pins)}
+            return {"linked": self.linked, "pins": dict(self.pins),
+                    "sensor": self.sensor}
 
     def subscribe(self):
         q = queue.Queue()
@@ -115,6 +117,25 @@ class Board:
         with self.lock:
             for q in self.listeners:
                 q.put({"tone": {"hz": hz, "t": t}})
+
+    def follow_sensor(self, path):
+        """The temperature sensor in radio range. Its launcher sends the MHz
+        of each packet the radio transmits, and "on" twice a second."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(path)
+        sock.settimeout(2)
+        while True:
+            try:
+                message = sock.recv(16)
+            except TimeoutError:
+                message = b""
+            if self.sensor != bool(message):
+                self.sensor = bool(message)
+                self.publish()
+            if message.isdigit():
+                with self.lock:
+                    for q in self.listeners:
+                        q.put({"packet": int(message)})
 
     def drive(self, line, level):
         with self.lock:
@@ -838,11 +859,12 @@ def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem
                 while True:
                     while not states.empty():
                         item = states.get_nowait()
-                        if "tone" in item:
-                            self.wfile.write(("event: tone\ndata: " +
-                                              json.dumps(item["tone"]) + "\n\n").encode())
-                        else:
+                        if "linked" in item:
                             state = item
+                            continue
+                        for event, data in item.items():
+                            self.wfile.write((f"event: {event}\ndata: " +
+                                              json.dumps(data) + "\n\n").encode())
                     if state is not None:
                         self.wfile.write(f"data: {json.dumps(state)}\n\n".encode())
                         state = None
@@ -882,15 +904,17 @@ def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem
                         item = q.get(timeout=15)
                     except queue.Empty:
                         item = board.snapshot()     # keep-alive
-                    # Coalesce a burst of states into the latest; tones all go.
+                    # Coalesce a burst of states into the latest; tones and
+                    # the sensor's packets all go.
                     state = None
                     while True:
-                        if "tone" in item:
-                            self.wfile.write(("event: tone\ndata: " +
-                                              json.dumps(item["tone"]) +
-                                              "\n\n").encode())
-                        else:
+                        if "linked" in item:
                             state = item
+                        else:
+                            for event, data in item.items():
+                                self.wfile.write((f"event: {event}\ndata: " +
+                                                  json.dumps(data) +
+                                                  "\n\n").encode())
                         if q.empty():
                             break
                         item = q.get_nowait()
@@ -1171,6 +1195,9 @@ def main():
                     help="backplate.py's --control, for /backplate")
     ap.add_argument("--zigbee", metavar="tcp:HOST:PORT",
                     help="ezsp_ncp.py's --control, for /zigbee")
+    ap.add_argument("--sensor", metavar="PATH",
+                    help="datagram socket to hear the temperature sensor's "
+                         "launcher on (boards/kr1/launch.py)")
     args = ap.parse_args()
     if args.gdb and args.fs and args.gdb != args.fs:
         ap.error("--gdb and --fs must share the same debugger endpoint")
@@ -1183,6 +1210,9 @@ def main():
 
     board = Board(args.board)
     threading.Thread(target=board.run, daemon=True).start()
+    if args.sensor:
+        threading.Thread(target=board.follow_sensor, args=(args.sensor,),
+                         daemon=True).start()
 
     qmp = Qmp(args.qmp) if args.qmp else None
     screen = Screen(qmp, args.screen_file or

@@ -136,7 +136,8 @@ nothing in the firmware aware of it:
 - the piezo: the clicks and tones the firmware plays (pwm-beeper on PWM1;
   a click is 2 kHz for 3 ms), as a square wave in the browser, timed by
   the guest. The header's "sound" toggle turns it on; browsers play
-  nothing before a click on the page.
+  nothing before a click on the page;
+- with `--kr1`, the temperature sensor and [its transmissions](qemu-kr1.md).
 
 Everything is a machine property or a chardev on localhost TCP ports
 (QEMU runs in a container, and unix sockets do not cross Docker Desktop's

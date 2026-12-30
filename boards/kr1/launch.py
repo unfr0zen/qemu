@@ -6,8 +6,10 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 
 FLASH_SIZE = 512 * 1024
@@ -35,6 +37,17 @@ def clear_boot_count(path):
                 flash.write(b"0")
 
 
+def follow(trace, tell):
+    """Pass on the MHz of each packet in QEMU's trace, and print the rest."""
+    for line in trace:
+        packet = re.match(rb"nrf52_radio_tx (\d+) MHz", line)
+        if packet:
+            tell(packet[1])
+        else:
+            sys.stderr.buffer.write(line)
+            sys.stderr.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", required=True)
@@ -51,6 +64,16 @@ def main():
     # Ctrl-C belongs to the thermostat's console.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     qemu = None
+    page = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    page.setblocking(False)
+
+    def tell(message):
+        """Send to ui.py's --sensor socket, if there is one."""
+        try:
+            page.sendto(message, f"{air}/ui")
+        except OSError:
+            pass
+
     try:
         if not os.path.exists(args.flash):
             if os.path.getsize(args.dump) != FLASH_SIZE:
@@ -59,14 +82,16 @@ def main():
         clear_boot_count(args.flash)
         qemu = subprocess.Popen(
             [args.qemu, "-M", "kr1,ble-netdev=ble", "-icount", "shift=4",
-             "-display", "none", "-serial", "null",
+             "-display", "none", "-serial", "null", "-trace", "nrf52_radio_tx",
              "-monitor", f"unix:{air}/monitor,server=on,wait=off",
              "-netdev", f"dgram,id=ble,local.type=unix,local.path={air}/sensor,"
              f"remote.type=unix,remote.path={air}/thermostat",
              "-drive", f"if=mtd,format=raw,file={args.flash.replace(',', ',,')}"],
-            stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        threading.Thread(target=follow, args=(qemu.stderr, tell), daemon=True).start()
         print(f"kr1 sensor: monitor {air}/monitor", file=sys.stderr)
         while qemu.poll() is None and alive(args.parent):
+            tell(b"on")
             time.sleep(0.5)
         return qemu.returncode or 0
     finally:

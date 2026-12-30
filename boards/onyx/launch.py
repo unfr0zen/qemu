@@ -143,6 +143,8 @@ def launch(args):
                       "--port", str(http),
                       "--name", "Nest onyx", "--face", "onyx",
                       "--backplate", f"tcp:127.0.0.1:{bpctl}", "--parent", str(os.getpid())]
+        if args.sensor:
+            ui_command += ["--sensor", args.sensor]
         keyboard = sys.stdin.isatty() and sys.stdout.isatty()
         if keyboard:
             ui_command.append("--keyboard")
@@ -202,6 +204,7 @@ def main():
     parser.add_argument("--opentherm", action="store_true")
     parser.add_argument("--ui", action="store_true")
     parser.add_argument("--ui-port", type=int, default=8075)
+    parser.add_argument("--sensor", help="ui.py's --sensor")
     parser.add_argument("--open-security", action="store_true",
                         help="emulate open SEC_CONFIG fuses for unsigned development images")
     parser.add_argument("--sdp-fit", help="FIT to load for the factory USB boot path")
