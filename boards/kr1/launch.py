@@ -13,6 +13,8 @@ import threading
 import time
 
 FLASH_SIZE = 512 * 1024
+# 30 times the real 32768 Hz: the firmware measures every 2 s, not 60 s.
+RTC1_HZ = 30 * 32768
 
 
 def alive(pid):
@@ -82,8 +84,10 @@ def main():
         clear_boot_count(args.flash)
         qemu = subprocess.Popen(
             [args.qemu, "-M", "kr1,ble-netdev=ble", "-icount", "shift=4",
+             "-global", f"nrf52832-soc.rtc1-frequency={RTC1_HZ}",
              "-display", "none", "-serial", "null", "-trace", "nrf52_radio_tx",
              "-monitor", f"unix:{air}/monitor,server=on,wait=off",
+             "-qmp", f"unix:{air}/qmp,server=on,wait=off",
              "-netdev", f"dgram,id=ble,local.type=unix,local.path={air}/sensor,"
              f"remote.type=unix,remote.path={air}/thermostat",
              "-drive", f"if=mtd,format=raw,file={args.flash.replace(',', ',,')}"],

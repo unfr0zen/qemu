@@ -82,6 +82,7 @@ Usage: provision.py [--ssid QEMU | --factory] [--onyx | --j49 NAND]
 """
 import argparse
 import importlib.util
+import json
 import os
 import re
 import select
@@ -505,16 +506,31 @@ def pair_sensor(con, path, onyx):
     listed = re.search(rb'value="([\w.,]*)"', listed.group(1) if listed else b"")
     sensors = listed.group(1).decode() if listed else ""
     name = f"kryptonite.{uid}"
-    values = {f"{name}.key": key}
+    # Without the last one, nlclient first asks to choose a sensor's room.
+    values = {f"{name}.key": key, "is_onboarded_to_rcs": "1"}
     if name not in sensors:
         values[f"{name}.whereid"] = "00000000-0000-0000-0000-00010000000c"
         values["associated_rcs_sensors"] = f"{sensors}{name},"
     if not onyx and con.run(f"grep -q '\"structure_id\"' {SETTINGS}") != 0:
         values["structure_id"] = "00000000-0000-0000-0000-000000000001"
         values["isonphoenix"] = "0"
-    if not set_settings(con, values):
-        return f"temperature sensor: {uid} already paired"
-    return f"temperature sensor: {uid} paired"
+    paired = "paired" if set_settings(con, values) else "already paired"
+    select_sensor(con, name)
+    return f"temperature sensor: {uid} {paired}, selected"
+
+
+def select_sensor(con, name):
+    """Make it the active sensor in the state nlclient's sensor manager starts
+    from. nlclient uses the backplate until the sensor is heard."""
+    state = json.dumps({
+        "active_sensors": name, "selected_sensor_type": "SINGLE_KRYPTONITE",
+        "rcs_control_setting": "OVERRIDE", "previous_schedule_slot": -1,
+        "multi_room_visible": False, "associated_sensor_info": [],
+    }, separators=(",", ":"))
+    if con.run("mount -t ubifs ubi0:data /media/data && "
+               f"printf %s {shlex.quote(state)} > /media/data/rcsmanager.json"
+               "; r=$?; sync; umount /media/data && [ $r = 0 ]") != 0:
+        raise RuntimeError("could not select the temperature sensor")
 
 
 def set_settings(con, values):

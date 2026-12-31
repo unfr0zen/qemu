@@ -1,4 +1,4 @@
-From f9c2a7582a616eb647a24d0e60d926678415cc9b Mon Sep 17 00:00:00 2001
+From 27db6f43db3cc375e4a2753295ad5c12bd667e3c Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 6/6] hw/arm: diamond3 machine
@@ -10,9 +10,9 @@ magwheel, BCM43341 on usdhc2, LM3695, EM357 radio, DA14580 BLE radio,
 piezo on PWM1, backplate detect and USB.
 ---
  hw/arm/Kconfig      |  10 +
- hw/arm/flintstone.c | 645 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/arm/flintstone.c | 662 ++++++++++++++++++++++++++++++++++++++++++++
  hw/arm/meson.build  |   1 +
- 3 files changed, 656 insertions(+)
+ 3 files changed, 673 insertions(+)
  create mode 100644 hw/arm/flintstone.c
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
@@ -38,10 +38,10 @@ index 2253801..c2af75a 100644
      default y
 diff --git a/hw/arm/flintstone.c b/hw/arm/flintstone.c
 new file mode 100644
-index 0000000..2aee733
+index 0000000..9005141
 --- /dev/null
 +++ b/hw/arm/flintstone.c
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,662 @@
 +/*
 + * Nest Display-3.4 ("Flintstone") machine — i.MX6SX board emulation.
 + *
@@ -102,6 +102,7 @@ index 0000000..2aee733
 +    bool ble_hci_test;
 +    bool temperature_sensors;
 +    char *ble_netdev;
++    bool ble_continuous_scan;
 +};
 +
 +static bool flintstone_get_sensors(Object *obj, Error **errp)
@@ -124,6 +125,17 @@ index 0000000..2aee733
 +{
 +    g_free(FLINTSTONE_MACHINE(obj)->ble_netdev);
 +    FLINTSTONE_MACHINE(obj)->ble_netdev = g_strdup(value);
++}
++
++static bool flintstone_get_ble_continuous_scan(Object *obj, Error **errp)
++{
++    return FLINTSTONE_MACHINE(obj)->ble_continuous_scan;
++}
++
++static void flintstone_set_ble_continuous_scan(Object *obj, bool value,
++                                               Error **errp)
++{
++    FLINTSTONE_MACHINE(obj)->ble_continuous_scan = value;
 +}
 +
 +static bool flintstone_get_ble_hci_test(Object *obj, Error **errp)
@@ -506,6 +518,8 @@ index 0000000..2aee733
 +        object_property_set_bool(OBJECT(ble), "temperature-sensors",
 +                                 fms->temperature_sensors,
 +                                 &error_fatal);
++        object_property_set_bool(OBJECT(ble), "continuous-scan",
++                                 fms->ble_continuous_scan, &error_fatal);
 +        if (fms->ble_netdev) {
 +            object_property_set_str(OBJECT(ble), "netdev", fms->ble_netdev,
 +                                    &error_fatal);
@@ -656,6 +670,9 @@ index 0000000..2aee733
 +                                   flintstone_set_sensors);
 +    object_class_property_add_str(oc, "ble-netdev", flintstone_get_ble_netdev,
 +                                  flintstone_set_ble_netdev);
++    object_class_property_add_bool(oc, "ble-continuous-scan",
++                                   flintstone_get_ble_continuous_scan,
++                                   flintstone_set_ble_continuous_scan);
 +    object_class_property_add_bool(oc, "ble-hci-test",
 +                                   flintstone_get_ble_hci_test,
 +                                   flintstone_set_ble_hci_test);

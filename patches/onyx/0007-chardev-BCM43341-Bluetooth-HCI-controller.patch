@@ -1,4 +1,4 @@
-From 4e016dd85b201c31f6de38c13c123cbdc32eac80 Mon Sep 17 00:00:00 2001
+From 2d2f3eeecea094f4d161b42aa37e9391e7f9ab39 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 16:59:55 -0500
 Subject: [PATCH 7/9] chardev: BCM43341 Bluetooth HCI controller
@@ -8,25 +8,26 @@ patch RAM download, the commands Linux and BlueZ bring a controller up
 with, and an LE scanner on a netdev with the vendor's service data filter
 and long scan intervals.
 ---
- chardev/char-bcm43341.c         | 726 ++++++++++++++++++++++++++++++++
+ chardev/char-bcm43341.c         | 740 ++++++++++++++++++++++++++++++++
  chardev/meson.build             |   1 +
  include/chardev/char-bcm43341.h |  10 +
- 3 files changed, 737 insertions(+)
+ 3 files changed, 751 insertions(+)
  create mode 100644 chardev/char-bcm43341.c
  create mode 100644 include/chardev/char-bcm43341.h
 
 diff --git a/chardev/char-bcm43341.c b/chardev/char-bcm43341.c
 new file mode 100644
-index 0000000..8d0d138
+index 0000000..17f68a0
 --- /dev/null
 +++ b/chardev/char-bcm43341.c
-@@ -0,0 +1,726 @@
+@@ -0,0 +1,740 @@
 +/*
 + * The Bluetooth half of the BCM43341: an HCI controller on a UART (H4)
 + *
 + * Broadcom's patch RAM download, the commands a Linux host initializes a
 + * dual-mode controller with, and an LE scanner on the netdev "netdev" with
-+ * the service data part of the advertising packet content filter (APCF).
++ * the service data part of the advertising packet content filter (APCF). With
++ * "continuous-scan" it listens for the whole of every scan interval.
 + * Nothing answers a page, an inquiry or an LE connection request, and
 + * advertising is accepted but not sent.
 + *
@@ -138,6 +139,7 @@ index 0000000..8d0d138
 +    Chardev parent_obj;
 +
 +    char *netdev;
++    bool continuous_scan;
 +    BleAir *air;
 +    QEMUTimer *tx_timer;
 +    bool powered;
@@ -423,7 +425,7 @@ index 0000000..8d0d138
 +        return STATUS_INVALID;
 +    }
 +    s->scan_interval = interval * SCAN_UNIT_NS;
-+    s->scan_window = window * SCAN_UNIT_NS;
++    s->scan_window = (s->continuous_scan ? interval : window) * SCAN_UNIT_NS;
 +    s->accept_only = filter_policy & 1;
 +    return 0;
 +}
@@ -681,6 +683,16 @@ index 0000000..8d0d138
 +    }
 +}
 +
++static bool bt_get_continuous_scan(Object *obj, Error **errp)
++{
++    return BCM43341_BT(obj)->continuous_scan;
++}
++
++static void bt_set_continuous_scan(Object *obj, bool value, Error **errp)
++{
++    BCM43341_BT(obj)->continuous_scan = value;
++}
++
 +static char *bt_get_netdev(Object *obj, Error **errp)
 +{
 +    return g_strdup(BCM43341_BT(obj)->netdev);
@@ -707,6 +719,8 @@ index 0000000..8d0d138
 +    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bt_flush, s);
 +    bt_reset(s);
 +    object_property_add_str(obj, "netdev", bt_get_netdev, bt_set_netdev);
++    object_property_add_bool(obj, "continuous-scan", bt_get_continuous_scan,
++                             bt_set_continuous_scan);
 +    qemu_register_reset(bt_system_reset, s);
 +}
 +

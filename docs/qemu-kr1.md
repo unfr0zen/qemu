@@ -21,16 +21,23 @@ decrypts them. The sensor needs a native build of QEMU.
 - The sensor's flash is a copy of the dump, `nand-state.bin.kr1` next to the
   NAND. Keep the two together: the beacon counter in it only goes up, and the
   thermostat takes an older counter for a replay.
-- The thermostat listens for 10.5 seconds every five minutes, so a change
-  takes that long to show.
-- The sensor sends a beacon a second for the first ten minutes, and one every
-  10 seconds later.
+- The pre-boot also selects the sensor as the thermostat's temperature source,
+  at every start with `--kr1`. The Sensors menu still changes it.
+- The thermostat's radio always listens (`-M ble-continuous-scan=on`). Without
+  the option it follows the stock software's schedule, 10.5 seconds every five
+  minutes.
+- The sensor's application timer runs 30 times as fast
+  (`-global nrf52832-soc.rtc1-frequency=983040`): it measures, and sends a
+  beacon with the result, every two seconds rather than every minute. The
+  beacon a second it adds after a start stops after 20 seconds, not ten
+  minutes.
 - Every start clears the count of short power-ups in the copy, so the sensor
   never starts in its [update mode](#beacons).
 
 With `--ui`, the page shows the sensor below the thermostat for as long as it
-runs, with a ring spreading out for each packet its radio sends: three per
-beacon, one on each advertising channel.
+runs, glowing with each beacon it sends. Scrolling over the sensor changes the
+temperature of its room by 0.5 °C per 100 px, as does `POST /sensor` with
+`{"delta": DEGREES_C}`.
 
 The room temperature is a property of the TMP112, in millidegrees Celsius.
 Set it in the sensor's monitor, a unix socket whose path `run.sh` prints:

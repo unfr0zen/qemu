@@ -1,4 +1,4 @@
-From 51ce5c1aa39f9431cde416e3bf883c659c134d10 Mon Sep 17 00:00:00 2001
+From 070bd65e8ec7282771c4ce416e4539e31aaea9e6 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 9/9] hw/arm: onyx machine
@@ -11,8 +11,8 @@ PWM8, the BCM43341 on usdhc2 and the Thread radio on ECSPI4.
  MAINTAINERS        |   5 +
  hw/arm/Kconfig     |   9 +
  hw/arm/meson.build |   1 +
- hw/arm/onyx.c      | 473 +++++++++++++++++++++++++++++++++++++++++++++
- 4 files changed, 488 insertions(+)
+ hw/arm/onyx.c      | 489 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 504 insertions(+)
  create mode 100644 hw/arm/onyx.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
@@ -65,10 +65,10 @@ index 6c01f3a..50e0343 100644
    'xen-stubs.c',
 diff --git a/hw/arm/onyx.c b/hw/arm/onyx.c
 new file mode 100644
-index 0000000..425010e
+index 0000000..9d4f5a8
 --- /dev/null
 +++ b/hw/arm/onyx.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,489 @@
 +/*
 + * Nest Thermostat E (Onyx), i.MX6UL.
 + *
@@ -112,6 +112,7 @@ index 0000000..425010e
 +    bool usb_boot;
 +    char *boot_rom;
 +    char *ble_netdev;
++    bool ble_continuous_scan;
 +};
 +
 +#define ONYX_RAM_SIZE (128 * MiB)
@@ -303,6 +304,8 @@ index 0000000..425010e
 +    }
 +    ble = qemu_chardev_new("onyx-ble", TYPE_BCM43341_BT, NULL, NULL,
 +                           &error_fatal);
++    object_property_set_bool(OBJECT(ble), "continuous-scan",
++                             s->ble_continuous_scan, &error_fatal);
 +    if (s->ble_netdev) {
 +        object_property_set_str(OBJECT(ble), "netdev", s->ble_netdev,
 +                                &error_fatal);
@@ -498,6 +501,16 @@ index 0000000..425010e
 +    ONYX_MACHINE(obj)->ble_netdev = g_strdup(value);
 +}
 +
++static bool onyx_get_ble_continuous_scan(Object *obj, Error **errp)
++{
++    return ONYX_MACHINE(obj)->ble_continuous_scan;
++}
++
++static void onyx_set_ble_continuous_scan(Object *obj, bool value, Error **errp)
++{
++    ONYX_MACHINE(obj)->ble_continuous_scan = value;
++}
++
 +static void onyx_finalize(Object *obj)
 +{
 +    g_free(ONYX_MACHINE(obj)->boot_rom);
@@ -517,6 +530,9 @@ index 0000000..425010e
 +                                  onyx_set_boot_rom);
 +    object_class_property_add_str(oc, "ble-netdev", onyx_get_ble_netdev,
 +                                  onyx_set_ble_netdev);
++    object_class_property_add_bool(oc, "ble-continuous-scan",
++                                   onyx_get_ble_continuous_scan,
++                                   onyx_set_ble_continuous_scan);
 +    mc->desc = "Nest Thermostat E (Onyx, i.MX6UL)";
 +    mc->init = onyx_init;
 +    mc->reset = onyx_reset;

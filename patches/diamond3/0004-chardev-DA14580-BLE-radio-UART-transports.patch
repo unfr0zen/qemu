@@ -1,4 +1,4 @@
-From 1212dc5e4852f6a34781daf17ef9eb3beada69dd Mon Sep 17 00:00:00 2001
+From db8ad3aca21e5d6f29cede18213a08f9e88a6831 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 4/6] chardev: DA14580 BLE radio UART transports
@@ -6,19 +6,19 @@ Subject: [PATCH 4/6] chardev: DA14580 BLE radio UART transports
 A chardev that plays the diamond3's DA14580 firmware over its UART
 transports, including paired Nest temperature sensors.
 ---
- chardev/char-da14580.c         | 1058 ++++++++++++++++++++++++++++++++
+ chardev/char-da14580.c         | 1076 ++++++++++++++++++++++++++++++++
  chardev/meson.build            |    3 +-
  include/chardev/char-da14580.h |    7 +
- 3 files changed, 1067 insertions(+), 1 deletion(-)
+ 3 files changed, 1085 insertions(+), 1 deletion(-)
  create mode 100644 chardev/char-da14580.c
  create mode 100644 include/chardev/char-da14580.h
 
 diff --git a/chardev/char-da14580.c b/chardev/char-da14580.c
 new file mode 100644
-index 0000000..8446b44
+index 0000000..e8abc35
 --- /dev/null
 +++ b/chardev/char-da14580.c
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1076 @@
 +/*
 + * Diamond3 DA14580 UART boot ROM and external-processor transport.
 + * SPDX-License-Identifier: GPL-2.0-or-later
@@ -47,7 +47,8 @@ index 0000000..8446b44
 +
 +/*
 + * Nest's scan is passive, 10.24 s on each channel, in windows that repeat.
-+ * The reports of a window wait for its end, and further ones are lost.
++ * The reports of a window wait for its end, and further ones are lost. With
++ * "continuous-scan" the window stays open and reports are immediate.
 + */
 +#define NEST_SCAN_INTERVAL_MS   10240
 +#define NEST_REPORTS            12
@@ -77,6 +78,7 @@ index 0000000..8446b44
 +    int64_t next_report, rom_ready_ms;
 +
 +    char *netdev;
++    bool continuous_scan;
 +    BleAir *air;
 +    QEMUTimer *window_timer;
 +    bool window_open;
@@ -171,6 +173,11 @@ index 0000000..8446b44
 +    da_gtl(s, 0xc801, 0x3f, 0x32, packet, sizeof(packet));
 +}
 +
++static bool da_nest_continuous(DA14580State *s)
++{
++    return s->continuous_scan || s->scan_window_ms == s->scan_period_ms;
++}
++
 +/* Open or close the scan window, and arrange for the opposite to follow */
 +static void da_nest_window(DA14580State *s, bool open)
 +{
@@ -185,8 +192,7 @@ index 0000000..8446b44
 +        }
 +        s->report_count = 0;
 +    }
-+    if (s->scanning && s->scan_window_ms &&
-+        s->scan_window_ms != s->scan_period_ms) {
++    if (s->scanning && s->scan_window_ms && !da_nest_continuous(s)) {
 +        timer_mod(s->window_timer, now + (open ? s->scan_window_ms :
 +                  s->scan_period_ms - s->scan_window_ms));
 +    }
@@ -271,7 +277,7 @@ index 0000000..8446b44
 +        return;
 +    }
 +    report[NEST_REPORT_SIZE - 1] = rssi;
-+    if (s->scan_window_ms == s->scan_period_ms) {
++    if (da_nest_continuous(s)) {
 +        da_nest_advertisement(s, report);
 +    } else if (s->report_count < NEST_REPORTS) {
 +        memcpy(s->reports[s->report_count++], report, sizeof(report));
@@ -1000,6 +1006,16 @@ index 0000000..8446b44
 +    DA14580(obj)->temperature_sensors = value;
 +}
 +
++static bool da_get_continuous_scan(Object *obj, Error **errp)
++{
++    return DA14580(obj)->continuous_scan;
++}
++
++static void da_set_continuous_scan(Object *obj, bool value, Error **errp)
++{
++    DA14580(obj)->continuous_scan = value;
++}
++
 +static char *da_get_netdev(Object *obj, Error **errp)
 +{
 +    return g_strdup(DA14580(obj)->netdev);
@@ -1028,6 +1044,8 @@ index 0000000..8446b44
 +                                   s);
 +    da_nest_reset(s);
 +    object_property_add_str(obj, "netdev", da_get_netdev, da_set_netdev);
++    object_property_add_bool(obj, "continuous-scan", da_get_continuous_scan,
++                             da_set_continuous_scan);
 +    object_property_add_bool(obj, "hci-test-firmware", da_get_hci, da_set_hci);
 +    object_property_add_bool(obj, "temperature-sensors", da_get_sensors,
 +                             da_set_sensors);

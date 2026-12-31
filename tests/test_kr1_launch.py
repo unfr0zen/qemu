@@ -52,6 +52,25 @@ class SensorLaunchTests(unittest.TestCase):
         self.assertEqual([i["packet"] for i in seen if "packet" in i], [2402, 2426, 2480])
         self.assertEqual([i["sensor"] for i in seen if "sensor" in i], [True, False])
 
+    def test_room_temperature(self):
+        qmp = ui.Qmp("unix:/nonexistent")
+        self.assertIn("error", qmp.warm_sensor(0.5))
+        room = {"value": 21000}
+
+        def execute(command, arguments):
+            self.assertEqual(arguments["path"], "/machine/tmp112")
+            if command == "qom-set":
+                room["value"] = arguments["value"]
+                return {"return": {}}
+            return {"return": room["value"]}
+
+        qmp.execute = execute
+        self.assertEqual(qmp.warm_sensor(0), {"return": 21000})
+        self.assertEqual(qmp.warm_sensor(-2.5), {"return": 18500})
+        self.assertEqual(room["value"], 18500)
+        self.assertEqual(qmp.warm_sensor(100), {"return": 50000})
+        self.assertEqual(qmp.warm_sensor(-100), {"return": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,7 @@
   html, body { margin: 0; }
   /* The wheel over the device turns the ring and over the console scrolls
      it; the page stays put under either. */
-  html:has(#device:hover, #term:hover), html.wheel-lock { overflow: hidden; }
+  html:has(#device:hover, #term:hover, #puck:hover), html.wheel-lock { overflow: hidden; }
   body {
     min-height: 100vh;
     background: radial-gradient(ellipse at 30% 15%, #67686d 0%, var(--bg) 45%, var(--bg-2) 100%);
@@ -57,14 +57,12 @@
   .sound.on { color: var(--on-bg); }
   svg.device { width: 100%; max-height: calc(100vh - 120px); flex: 1; min-height: 0; overflow: visible; }
   /* The temperature sensor, while one is in radio range. */
-  svg.sensor { flex: none; width: 100%; height: clamp(96px, 20vh, 184px); overflow: visible; }
+  svg.sensor { flex: none; width: 100%; height: clamp(96px, 20vh, 184px); margin-bottom: 12px; overflow: visible; }
   svg.sensor[hidden] { display: none; }
-  /* A ring of light: a bright line with a glow around it. */
-  .wave circle { fill: none; stroke: #6fccff; vector-effect: non-scaling-stroke; }
-  .wave circle:nth-child(1) { stroke-width: 14px; opacity: .1; }
-  .wave circle:nth-child(2) { stroke-width: 6px; opacity: .22; }
-  .wave circle:nth-child(3) { stroke-width: 1.8px; stroke: #c4eaff; }
-  .wave, #halo { transform-origin: 170px 60px; }
+  #puck { cursor: ns-resize; }
+  #sensorTemp { font-size: 8.5px; fill: #6f706b; text-anchor: middle; opacity: 0; transition: opacity .3s; }
+  #puck:hover #sensorTemp { opacity: 1; }
+  #halo { pointer-events: none; }
   .hint { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); width: max-content; max-width: 92%;
           font-size: 12px; color: var(--on-bg-muted); text-align: center; padding: 8px 12px; border-radius: 10px;
           background: var(--panel); border: 1px solid var(--line); backdrop-filter: blur(4px); }
@@ -368,35 +366,31 @@
       </g>
     </svg>
 
-    <!-- The Nest Temperature Sensor (run.sh --kr1), with a ring spreading
-         out for each packet its radio sends. The rings show at the sides and
-         dissolve toward the thermostat above and the text below. -->
+    <!-- The Nest Temperature Sensor (run.sh --kr1), glowing with each beacon
+         it sends. -->
     <svg class="sensor" id="sensor" viewBox="0 0 340 120" role="img" hidden>
       <title>Nest Temperature Sensor</title>
       <defs>
-        <linearGradient id="waveFade" x1="0" y1="0" x2="0" y2="1">
-          <stop offset=".02" stop-color="#000"/>
-          <stop offset=".5"  stop-color="#fff"/>
-          <stop offset=".98" stop-color="#000"/>
-        </linearGradient>
-        <mask id="waveMask" maskUnits="userSpaceOnUse" x="-40" y="0" width="420" height="120">
-          <rect x="-40" width="420" height="120" fill="url(#waveFade)"/>
-        </mask>
         <radialGradient id="haloGlow">
-          <stop offset=".8" stop-color="#6fccff" stop-opacity=".7"/>
+          <stop offset=".56" stop-color="#6fccff" stop-opacity=".6"/>
+          <stop offset=".66" stop-color="#6fccff" stop-opacity=".32"/>
+          <stop offset=".8"  stop-color="#6fccff" stop-opacity=".1"/>
           <stop offset="1"   stop-color="#6fccff" stop-opacity="0"/>
         </radialGradient>
       </defs>
-      <g id="waves" mask="url(#waveMask)"></g>
-      <circle id="halo" cx="170" cy="60" r="61" fill="url(#haloGlow)" opacity="0"/>
+      <circle id="halo" cx="170" cy="60" r="86" fill="url(#haloGlow)" opacity="0"/>
       <circle cx="174" cy="66" r="49" fill="#000" opacity=".38" filter="url(#contact)"/>
-      <circle cx="170" cy="60" r="50" fill="url(#sensorBody)"/>
-      <circle cx="170" cy="60" r="50" fill="url(#sensorRoll)"/>
-      <!-- the wordmark, pressed into the plastic -->
-      <g transform="translate(151.5 52.5) scale(.01845 .0166)">
-        <use href="#wordmark" x="-24" y="-31" fill="#000" fill-opacity=".3"/>
-        <use href="#wordmark" x="27" y="40" fill="#fff"/>
-        <use href="#wordmark" fill="#ebebe8"/>
+      <!-- scrolling over it changes the temperature of its room -->
+      <g id="puck">
+        <circle cx="170" cy="60" r="50" fill="url(#sensorBody)"/>
+        <circle cx="170" cy="60" r="50" fill="url(#sensorRoll)"/>
+        <!-- the wordmark, pressed into the plastic -->
+        <g transform="translate(151.5 52.5) scale(.01845 .0166)">
+          <use href="#wordmark" x="-24" y="-31" fill="#000" fill-opacity=".3"/>
+          <use href="#wordmark" x="27" y="40" fill="#fff"/>
+          <use href="#wordmark" fill="#ebebe8"/>
+        </g>
+        <text id="sensorTemp" x="170" y="87"></text>
       </g>
     </svg>
 
@@ -687,33 +681,15 @@
   }, 1000);
 
   /* ---------- the temperature sensor's radio ---------- */
-  // A beacon is the same packet on the three advertising channels within a
-  // few ms, so their rings start one after the other to be told apart.
-  const CHANNELS = [2402, 2426, 2480];
-  const lastPacket = {};
+  // A beacon is the same packet on the three advertising channels: glow with
+  // the first of them.
+  let lastBeacon = -Infinity;
   function onPacket(mhz) {
     const now = performance.now();
-    if (now - lastPacket[mhz] < 500) return;    // the update mode sends 30 a second
-    lastPacket[mhz] = now;
-    const channel = Math.max(CHANNELS.indexOf(mhz), 0);
-    const wave = document.createElementNS(NS, "g");
-    wave.setAttribute("class", "wave");
-    for (let i = 0; i < 3; i++) {
-      const ring = document.createElementNS(NS, "circle");
-      ring.setAttribute("cx", 170); ring.setAttribute("cy", 60); ring.setAttribute("r", 50);
-      wave.append(ring);
-    }
-    $("waves").append(wave);
-    wave.animate([
-      { transform: "scale(.95)", opacity: 0 },
-      { transform: "scale(1.25)", opacity: 1, offset: .12 },
-      { transform: "scale(3.3)", opacity: 0 },
-    ], { duration: 2000, delay: channel * 200, fill: "both", easing: "cubic-bezier(.3, .5, .6, .9)" })
-      .onfinish = () => wave.remove();
-    if (channel === 0) {
-      $("halo").animate([{ opacity: 0 }, { opacity: 1, offset: .25 }, { opacity: 0 }],
-                        { duration: 900, easing: "ease-out" });
-    }
+    if (mhz !== 2402 || now - lastBeacon < 500) return;   // the update mode sends 30 a second
+    lastBeacon = now;
+    $("halo").animate([{ opacity: 0 }, { opacity: 1, offset: .3 }, { opacity: 0 }],
+                      { duration: 1400, easing: "ease-in-out" });
   }
 
   /* ---------- the piezo ---------- */
@@ -853,12 +829,12 @@
     document.documentElement.classList.remove("wheel-lock");
   }
   window.addEventListener("wheel", (e) => {
-    if (!$("term").contains(e.target) && !$("device").contains(e.target)) return;
+    if (!["term", "device", "puck"].some((id) => $(id).contains(e.target))) return;
     document.documentElement.classList.add("wheel-lock");
     clearTimeout(wheelLockTimer);
     wheelLockTimer = setTimeout(wheelUnlock, 1000);
   }, { capture: true, passive: true });
-  for (const id of ["device", "term"]) {
+  for (const id of ["device", "term", "puck"]) {
     $(id).addEventListener("pointerleave", wheelUnlock);
   }
   $("device").addEventListener("wheel", (e) => {
@@ -868,6 +844,36 @@
     if (steps) {
       scrollAcc -= steps * SCROLL_PX;
       turn(steps);
+    }
+  }, { passive: false });
+  // Over the temperature sensor it changes its room's temperature, half a
+  // degree (C) where the ring would turn a detent.
+  let sensorAcc = 0, warmer = 0, sensorBusy = false;
+  async function warmSensor(delta) {
+    warmer += delta;
+    if (sensorBusy) return;
+    sensorBusy = true;
+    do {
+      const d = warmer;
+      warmer = 0;
+      try {
+        const r = await fetch("/sensor", { method: "POST", body: JSON.stringify({ delta: d }) });
+        const c = (await r.json()).temperature;
+        $("sensorTemp").textContent = `${c.toFixed(1)} °C · ${(c * 1.8 + 32).toFixed(1)} °F`;
+      } catch (e) {
+        $("sensorTemp").textContent = "not reachable";
+      }
+    } while (warmer);
+    sensorBusy = false;
+  }
+  $("puck").addEventListener("pointerenter", () => warmSensor(0));
+  $("puck").addEventListener("wheel", (e) => {
+    e.preventDefault();
+    sensorAcc += e.deltaMode === 0 ? e.deltaY : e.deltaY * SCROLL_PX;
+    const steps = Math.trunc(sensorAcc / SCROLL_PX);
+    if (steps) {
+      sensorAcc -= steps * SCROLL_PX;
+      warmSensor(steps * 0.5);
     }
   }, { passive: false });
   // Keyboard, whichever part (ring or face) has focus: arrows turn the

@@ -28,6 +28,8 @@ class DA14580Tests(unittest.TestCase):
         machine = ["-M", "diamond3"]
         if "air" in self._testMethodName:
             machine = self.air.arguments("diamond3")
+        if "continuous" in self._testMethodName:
+            machine += ["-M", "ble-continuous-scan=on"]
         self.proc = subprocess.Popen([
             os.environ["QEMU_SYSTEM_ARM"], *machine, "-accel", "qtest",
             "-display", "none", "-nodefaults",
@@ -259,6 +261,16 @@ class DA14580Tests(unittest.TestCase):
         self.assert_reports((beacons[13], -50))
         self.nest(10)
         self.assertEqual(self.receive(12)[9:], b"\x0c\x00\x01")
+
+    def test_air_continuous_scan(self):
+        self.scan_air(10500, 300)
+        for counter in range(4):
+            beacon = sensor_data(1, counter)
+            for channel in (37, 38, 39):
+                self.air.send(beacon, channel=channel)
+            self.assert_reports((beacon, -50))
+            self.assert_quiet()
+            self.command("clock_step 55000000000")
 
     def hci(self, opcode, payload=b""):
         self.send(b"\x01" + struct.pack("<HB", opcode, len(payload)) + payload)

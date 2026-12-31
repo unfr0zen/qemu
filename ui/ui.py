@@ -523,6 +523,16 @@ class Qmp:
                                      "value": pos + int(delta)})
         return r if "error" in r else {"return": pos + int(delta)}
 
+    def warm_sensor(self, delta):
+        """Change the temperature sensor's room by delta (C), within 0-50 C."""
+        where = {"path": "/machine/tmp112", "property": "temperature"}
+        r = self.execute("qom-get", where)
+        if "error" in r or not delta:
+            return r
+        value = min(max(r["return"] + round(delta * 1000), 0), 50000)
+        r = self.execute("qom-set", {**where, "value": value})
+        return r if "error" in r else {"return": value}
+
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -557,7 +567,7 @@ def zigbee_control(spec, command):
 
 
 def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem=None,
-                 debugger=None, face="steel", zigbee=None):
+                 debugger=None, face="steel", zigbee=None, sensor=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -724,6 +734,21 @@ def make_handler(board, log, screen, qmp, pins, name, backplate=None, filesystem
                 else:
                     r = qmp.turn_wheel(want["delta"])
                 body = json.dumps({"position": r.get("return"),
+                                   "error": r.get("error", {}).get("desc")})
+                self.send_body(200 if "return" in r else 500,
+                               "application/json", body.encode())
+            elif self.path == "/sensor":
+                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    delta = float(json.loads(self.rfile.read(n) or b"{}").get("delta", 0))
+                except (ValueError, TypeError, AttributeError):
+                    self.send_body(400, "text/plain", b"bad delta\n")
+                    return
+                if not sensor:
+                    self.send_body(503, "text/plain", b"no temperature sensor\n")
+                    return
+                r = sensor.warm_sensor(delta)
+                body = json.dumps({"temperature": r["return"] / 1000 if "return" in r else None,
                                    "error": r.get("error", {}).get("desc")})
                 self.send_body(200 if "return" in r else 500,
                                "application/json", body.encode())
@@ -1210,7 +1235,9 @@ def main():
 
     board = Board(args.board)
     threading.Thread(target=board.run, daemon=True).start()
+    sensor = None
     if args.sensor:
+        sensor = Qmp(os.path.join(os.path.dirname(args.sensor), "qmp"))
         threading.Thread(target=board.follow_sensor, args=(args.sensor,),
                          daemon=True).start()
 
@@ -1234,7 +1261,8 @@ def main():
     server = Server(("127.0.0.1", args.port),
                     make_handler(board, log, screen, qmp, parse_pins(args.pins),
                                  args.name, backplate,
-                                 filesystem, debugger, args.face, args.zigbee))
+                                 filesystem, debugger, args.face, args.zigbee,
+                                 sensor))
     if log and args.keyboard and os.isatty(0):
         threading.Thread(target=Keyboard(log, qmp, args.parent).run,
                          daemon=True).start()

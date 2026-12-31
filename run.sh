@@ -433,11 +433,12 @@ fi
 # The sensor (--kr1) is a second QEMU, on a network of its own with the
 # thermostat's Bluetooth radio. Its flash sits next to the NAND: the counter
 # in it only goes up, and the thermostat takes an older one for a replay.
+# The thermostat's radio always listens, rather than 10.5 s every 5 minutes.
 start_kr1() {
     air=$(mktemp -d "${TMPDIR:-/tmp}/nest-ble.XXXXXX")
     python3 "$script_path/boards/kr1/launch.py" --qemu "$QEMU" --dump "$kr1" \
         --flash "$NAND.kr1" --air "$air" --parent $$ &
-    BLE_ARGS="-M ble-netdev=ble -netdev dgram,id=ble,local.type=unix,local.path=$air/thermostat,remote.type=unix,remote.path=$air/sensor"
+    BLE_ARGS="-M ble-netdev=ble,ble-continuous-scan=on -netdev dgram,id=ble,local.type=unix,local.path=$air/thermostat,remote.type=unix,remote.path=$air/sensor"
 }
 BLE_ARGS=""
 if [ "$machine" = onyx ]; then

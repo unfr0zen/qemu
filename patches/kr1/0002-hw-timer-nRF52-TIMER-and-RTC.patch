@@ -1,4 +1,4 @@
-From dc3dad6dd7c143dbe0ce034807ac0c502e65e279 Mon Sep 17 00:00:00 2001
+From e7550d9d000052200ba1dedb6d9a5b2fbc23247a Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 15:47:28 -0500
 Subject: [PATCH 02/13] hw/timer: nRF52 TIMER and RTC
@@ -8,8 +8,8 @@ and share the compare logic. Counter mode is not modelled.
 ---
  MAINTAINERS            |   1 +
  hw/timer/meson.build   |   1 +
- hw/timer/nrf52_timer.c | 345 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 347 insertions(+)
+ hw/timer/nrf52_timer.c | 359 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 361 insertions(+)
  create mode 100644 hw/timer/nrf52_timer.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
@@ -38,10 +38,10 @@ index 3c9795c..018ef36 100644
  system_ss.add(when: 'CONFIG_SH_TIMER', if_true: files('sh_timer.c'))
 diff --git a/hw/timer/nrf52_timer.c b/hw/timer/nrf52_timer.c
 new file mode 100644
-index 0000000..b4ba0fa
+index 0000000..99c6ca0
 --- /dev/null
 +++ b/hw/timer/nrf52_timer.c
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,359 @@
 +/*
 + * nRF52 TIMER and RTC
 + *
@@ -61,6 +61,7 @@ index 0000000..b4ba0fa
 +#include "qemu/host-utils.h"
 +#include "qemu/log.h"
 +#include "qemu/timer.h"
++#include "hw/core/qdev-properties.h"
 +#include "hw/misc/nrf52_periph.h"
 +
 +#define NUM_CC              6
@@ -98,6 +99,7 @@ index 0000000..b4ba0fa
 +
 +    QEMUTimer timer;
 +    bool rtc;
++    uint32_t rtc_hz;
 +    bool running;
 +    /* The count was @base at @base_ns; @done counts since are compared */
 +    int64_t base_ns;
@@ -109,7 +111,8 @@ index 0000000..b4ba0fa
 +{
 +    uint32_t *regs = NRF52_PERIPH(s)->regs;
 +
-+    return s->rtc ? RTC_HZ : TIMER_HZ >> MIN(regs[TIMER_PRESCALER / 4] & 15, 9);
++    return s->rtc ? s->rtc_hz :
++           TIMER_HZ >> MIN(regs[TIMER_PRESCALER / 4] & 15, 9);
 +}
 +
 +/* Clock cycles per count */
@@ -368,6 +371,16 @@ index 0000000..b4ba0fa
 +    k->set_inten = counter_set_inten;
 +}
 +
++/* A higher frequency makes the time the firmware measures go by faster */
++static const Property rtc_properties[] = {
++    DEFINE_PROP_UINT32("frequency", NRF52CounterState, rtc_hz, RTC_HZ),
++};
++
++static void rtc_class_init(ObjectClass *klass, const void *data)
++{
++    device_class_set_props(DEVICE_CLASS(klass), rtc_properties);
++}
++
 +static const TypeInfo nrf52_timer_types[] = {
 +    {
 +        .name = TYPE_NRF52_COUNTER,
@@ -383,6 +396,7 @@ index 0000000..b4ba0fa
 +        .name = "nrf52-rtc",
 +        .parent = TYPE_NRF52_COUNTER,
 +        .instance_init = rtc_init,
++        .class_init = rtc_class_init,
 +    },
 +};
 +

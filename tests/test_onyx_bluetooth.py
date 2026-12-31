@@ -24,8 +24,11 @@ class OnyxBluetoothTests(unittest.TestCase):
         root = directory.name
         self.air = Air(root)
         self.addCleanup(self.air.close)
+        machine = self.air.arguments("onyx")
+        if "continuous" in self._testMethodName:
+            machine += ["-M", "ble-continuous-scan=on"]
         self.proc = subprocess.Popen([
-            os.environ["QEMU_SYSTEM_ARM"], *self.air.arguments("onyx"),
+            os.environ["QEMU_SYSTEM_ARM"], *machine,
             "-accel", "qtest", "-display", "none", "-nodefaults",
             "-qtest", f"unix:{root}/qtest,server=on,wait=off",
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -178,6 +181,17 @@ class OnyxBluetoothTests(unittest.TestCase):
         self.air.send(data, channel=38)
         self.assert_report(data)
         self.assert_quiet()
+
+    def test_continuous_scan(self):
+        data = sensor_data()
+        self.hci(0xfd5a, struct.pack("<BIIBB", 0, 480000, 16800, 0, 0))
+        self.scan()
+        for _ in range(4):
+            for channel in (37, 38, 39):
+                self.air.send(data, channel=channel)
+            self.assert_report(data)
+            self.assert_quiet()
+            self.step(155)
 
     def filter_sensor(self, index, sensor):
         pattern = struct.pack("<HBBH", 0, 0, 0, sensor) + bytes(4)

@@ -1,4 +1,4 @@
-From 7b98e420097fbd843c7e6a61e07a131879696ee4 Mon Sep 17 00:00:00 2001
+From 5c826992ee71a5d69521140d45cdbfa8799f9096 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 15:47:29 -0500
 Subject: [PATCH 12/13] hw/arm: nRF52832 SoC
@@ -9,10 +9,10 @@ peripherals. The UART is the nRF51 one.
  MAINTAINERS                   |   2 +
  hw/arm/Kconfig                |   6 +
  hw/arm/meson.build            |   1 +
- hw/arm/nrf52832_soc.c         | 265 ++++++++++++++++++++++++++++++++++
+ hw/arm/nrf52832_soc.c         | 268 ++++++++++++++++++++++++++++++++++
  hw/char/meson.build           |   1 +
  include/hw/arm/nrf52832_soc.h |  29 ++++
- 6 files changed, 304 insertions(+)
+ 6 files changed, 307 insertions(+)
  create mode 100644 hw/arm/nrf52832_soc.c
  create mode 100644 include/hw/arm/nrf52832_soc.h
 
@@ -67,10 +67,10 @@ index 76ba3d0..858c0f8 100644
    'aspeed_soc_common.c',
 diff --git a/hw/arm/nrf52832_soc.c b/hw/arm/nrf52832_soc.c
 new file mode 100644
-index 0000000..2eac57d
+index 0000000..b779169
 --- /dev/null
 +++ b/hw/arm/nrf52832_soc.c
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,268 @@
 +/*
 + * Nordic Semiconductor nRF52832 SoC
 + *
@@ -308,6 +308,9 @@ index 0000000..2eac57d
 +        qdev_prop_set_uint8(DEVICE(periph), "id", id);
 +        s->periph[id] = NRF52_PERIPH(periph);
 +    }
++    /* RTC0 times the SoftDevice's radio events, RTC1 the application's */
++    object_property_add_alias(obj, "rtc1-frequency", OBJECT(s->periph[17]),
++                              "frequency");
 +    object_initialize_child(obj, "uart", &s->uart, TYPE_NRF51_UART);
 +    object_property_add_alias(obj, "serial0", OBJECT(&s->uart), "chardev");
 +
