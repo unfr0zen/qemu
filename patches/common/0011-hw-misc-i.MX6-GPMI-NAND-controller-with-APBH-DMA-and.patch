@@ -1,4 +1,4 @@
-From 2bac517c7f8ae0bd5c3aabca35ab71a3a19a3e5a Mon Sep 17 00:00:00 2001
+From d272b53616e71fe6f47602d36119a83af2ebefa4 Mon Sep 17 00:00:00 2001
 From: will <will-tm@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 12:00:00 -0500
 Subject: [PATCH 11/23] hw/misc: i.MX6 GPMI NAND controller with APBH DMA and
@@ -9,19 +9,19 @@ backed by a NAND image of data pages: raw and ECC page reads and
 programs, erase, status, the BCH version at both offsets, channel
 semaphores, and the geometries of the i.MX6SX and i.MX6UL boards.
 ---
- hw/misc/imx_gpmi_nand.c         | 1011 +++++++++++++++++++++++++++++++
+ hw/misc/imx_gpmi_nand.c         | 1094 +++++++++++++++++++++++++++++++
  hw/misc/meson.build             |    1 +
- include/hw/misc/imx_gpmi_nand.h |  107 ++++
- 3 files changed, 1119 insertions(+)
+ include/hw/misc/imx_gpmi_nand.h |  113 ++++
+ 3 files changed, 1208 insertions(+)
  create mode 100644 hw/misc/imx_gpmi_nand.c
  create mode 100644 include/hw/misc/imx_gpmi_nand.h
 
 diff --git a/hw/misc/imx_gpmi_nand.c b/hw/misc/imx_gpmi_nand.c
 new file mode 100644
-index 0000000..d14a9eb
+index 0000000..9ad171c
 --- /dev/null
 +++ b/hw/misc/imx_gpmi_nand.c
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1094 @@
 +/*
 + * i.MX6 GPMI NAND flash controller emulation (APBH DMA + GPMI + BCH)
 + *
@@ -120,6 +120,9 @@ index 0000000..d14a9eb
 +    [254] = 0x64, 0x63, /* ONFI CRC16, seed 0x4f4e, polynomial 0x8005. */
 +};
 +
++#define NAND_STATUS_READY   0xc0 /* ready, not write-protected, no error */
++#define NAND_STATUS_FAIL    0x01
++
 +static void nand_reset_chip(ImxGpmiNandState *s)
 +{
 +    s->last_cmd = 0;
@@ -127,7 +130,7 @@ index 0000000..d14a9eb
 +    s->addr_expect = 0;
 +    s->col = 0;
 +    s->row = 0;
-+    s->status = 0xc0; /* ready, not write-protected, no error */
++    s->status = NAND_STATUS_READY;
 +    s->stream = GPMI_STREAM_NONE;
 +    s->stream_pos = 0;
 +    s->page_len = 0;
@@ -154,9 +157,47 @@ index 0000000..d14a9eb
 +    }
 +}
 +
++/* The image offset of a page's spare area: they follow the last page. */
++static int64_t nand_spare_offset(uint32_t row)
++{
++    return (int64_t)IMX_GPMI_NAND_PAGES * IMX_GPMI_NAND_PAGE_SIZE +
++           (int64_t)row * IMX_GPMI_NAND_OOB_SIZE;
++}
++
++/* The spare area of the addressed page, erased where the image holds none. */
++static void nand_read_spare(ImxGpmiNandState *s, uint8_t *spare)
++{
++    if (!s->has_spare || s->row >= IMX_GPMI_NAND_PAGES ||
++        blk_pread(s->blk, nand_spare_offset(s->row), IMX_GPMI_NAND_OOB_SIZE,
++                  spare, 0) < 0) {
++        memset(spare, 0xff, IMX_GPMI_NAND_OOB_SIZE);
++    }
++}
++
++static void nand_program_spare(ImxGpmiNandState *s, uint32_t col,
++                               const uint8_t *data, uint32_t len)
++{
++    uint8_t spare[IMX_GPMI_NAND_OOB_SIZE];
++    uint32_t i;
++
++    if (!s->has_spare || s->row >= IMX_GPMI_NAND_PAGES ||
++        col >= sizeof(spare)) {
++        return;
++    }
++    nand_read_spare(s, spare);
++    for (i = 0; i < MIN(len, sizeof(spare) - col); i++) {
++        spare[col + i] &= data[i];
++    }
++    if (blk_pwrite(s->blk, nand_spare_offset(s->row), sizeof(spare), spare,
++                   0) < 0) {
++        s->failed = true;
++    }
++}
++
 +/*
 + * NAND program: bits can only go from 1 to 0, so AND the data into the
-+ * page at `col`. The backend holds no OOB, so bytes past the page drop.
++ * page at `col`; the bytes past the page go to its spare area. An error of
++ * the backend (blkdebug injects them) is a failed program.
 + */
 +static void nand_program(ImxGpmiNandState *s, uint32_t col,
 +                         const uint8_t *data, uint32_t len)
@@ -165,18 +206,30 @@ index 0000000..d14a9eb
 +    int64_t off = (int64_t)s->row * IMX_GPMI_NAND_PAGE_SIZE;
 +    uint32_t i;
 +
-+    if (!s->blk || !blk_is_writable(s->blk) ||
-+        col >= IMX_GPMI_NAND_PAGE_SIZE) {
++    if (!s->blk || !blk_is_writable(s->blk)) {
 +        return;
 +    }
-+    len = MIN(len, IMX_GPMI_NAND_PAGE_SIZE - col);
++    if (col + len > IMX_GPMI_NAND_PAGE_SIZE) {
++        uint32_t skip = col < IMX_GPMI_NAND_PAGE_SIZE ?
++                        IMX_GPMI_NAND_PAGE_SIZE - col : 0;
++
++        nand_program_spare(s, col + skip - IMX_GPMI_NAND_PAGE_SIZE,
++                           data + skip, len - skip);
++        len = skip;
++    }
++    if (!len) {
++        return;
++    }
 +    if (blk_pread(s->blk, off, sizeof(page), page, 0) < 0) {
++        s->failed = true;
 +        return;
 +    }
 +    for (i = 0; i < len; i++) {
 +        page[col + i] &= data[i];
 +    }
-+    blk_pwrite(s->blk, off, sizeof(page), page, 0);
++    if (blk_pwrite(s->blk, off, sizeof(page), page, 0) < 0) {
++        s->failed = true;
++    }
 +}
 +
 +static void nand_command(ImxGpmiNandState *s, uint8_t cmd)
@@ -217,8 +270,9 @@ index 0000000..d14a9eb
 +            if (!s->blk ||
 +                blk_pread(s->blk, (int64_t)s->row * IMX_GPMI_NAND_PAGE_SIZE,
 +                          IMX_GPMI_NAND_PAGE_SIZE, s->read_buf, 0) < 0) {
-+                memset(s->read_buf, 0xff, sizeof(s->read_buf));
++                memset(s->read_buf, 0xff, IMX_GPMI_NAND_PAGE_SIZE);
 +            }
++            nand_read_spare(s, s->read_buf + IMX_GPMI_NAND_PAGE_SIZE);
 +            s->stream = GPMI_STREAM_PAGE;
 +            s->stream_pos = s->col;
 +        }
@@ -234,6 +288,7 @@ index 0000000..d14a9eb
 +        s->addr_expect = 5;
 +        s->page_len = 0;
 +        s->programming = true;
++        s->failed = false;
 +        break;
 +    case 0x10: /* program, second cycle */
 +        /* Raw data sent over the bus; an ECC program already wrote the
@@ -242,13 +297,14 @@ index 0000000..d14a9eb
 +            nand_program(s, s->col, s->page_buf, s->page_len);
 +        }
 +        s->programming = false;
-+        s->status = 0xc0;
++        s->status = NAND_STATUS_READY | (s->failed ? NAND_STATUS_FAIL : 0);
 +        break;
 +    case 0x60: /* erase, first cycle */
 +        s->last_cmd = 0x60;
 +        s->addr_expect = 3;
 +        break;
 +    case 0xd0: /* erase, second cycle */
++        s->failed = false;
 +        if (s->last_cmd == 0x60 && s->blk && blk_is_writable(s->blk)) {
 +            int64_t off = (int64_t)(s->row / IMX_GPMI_NAND_BLOCK_PAGES) *
 +                          IMX_GPMI_NAND_BLOCK_PAGES * IMX_GPMI_NAND_PAGE_SIZE;
@@ -258,11 +314,17 @@ index 0000000..d14a9eb
 +            /* Erased NAND reads all ones, not zeroes. */
 +            memset(ones, 0xff, IMX_GPMI_NAND_BLOCK_PAGES *
 +                               IMX_GPMI_NAND_PAGE_SIZE);
-+            blk_pwrite(s->blk, off,
-+                       IMX_GPMI_NAND_BLOCK_PAGES * IMX_GPMI_NAND_PAGE_SIZE,
-+                       ones, 0);
++            s->failed = blk_pwrite(s->blk, off, IMX_GPMI_NAND_BLOCK_PAGES *
++                                   IMX_GPMI_NAND_PAGE_SIZE, ones, 0) < 0;
++            /* The marks go too: a chip has no other record of them. */
++            if (s->has_spare && s->row < IMX_GPMI_NAND_PAGES && !s->failed) {
++                off = nand_spare_offset(QEMU_ALIGN_DOWN(
++                    s->row, IMX_GPMI_NAND_BLOCK_PAGES));
++                s->failed = blk_pwrite(s->blk, off, IMX_GPMI_NAND_BLOCK_PAGES *
++                                       IMX_GPMI_NAND_OOB_SIZE, ones, 0) < 0;
++            }
 +        }
-+        s->status = 0xc0;
++        s->status = NAND_STATUS_READY | (s->failed ? NAND_STATUS_FAIL : 0);
 +        break;
 +    default:
 +        s->last_cmd = cmd;
@@ -299,12 +361,12 @@ index 0000000..d14a9eb
 +    case GPMI_STREAM_PAGE:
 +        /*
 +         * A raw read gets the logical page (the backend has no ECC
-+         * layout to interleave), then all-ones for the OOB the backend
-+         * does not hold: erased, so every bad-block marker reads good.
-+         * U-Boot 2023's mxs_nand reads the marker this way.
++         * layout to interleave), then its spare area, whose first byte
++         * is the bad block mark. U-Boot 2023's mxs_nand reads the marker
++         * this way.
 +         */
-+        return s->stream_pos < IMX_GPMI_NAND_PAGE_SIZE ?
-+               s->read_buf[s->stream_pos++] : (s->stream_pos++, 0xff);
++        return s->stream_pos < ARRAY_SIZE(s->read_buf) ?
++               s->read_buf[s->stream_pos++] : 0xff;
 +    default:
 +        return 0;
 +    }
@@ -361,11 +423,13 @@ index 0000000..d14a9eb
 +
 +/*
 + * The boot ROM reads the firmware configuration block with a layout of its
-+ * own (8 chunks of 128 bytes, BCH40, 32 bytes of metadata). Such a page is
-+ * programmed raw, so the backend holds it as it is on the chip: metadata,
-+ * then each chunk followed by its parity. Take the chunks out from between.
++ * own (8 chunks of 128 bytes, BCH40, 32 bytes of metadata). Nest programs
++ * such a page raw and U-Boot 2023's nandbcb through the BCH, so the backend
++ * holds it as it is on the chip: metadata, then each chunk followed by its
++ * parity. Take the chunks out from between, or put them there (`write`);
++ * parity the BCH would write is left erased, as nothing checks it.
 + */
-+static void gpmi_raw_layout_read(ImxGpmiNandState *s, const uint8_t *page)
++static void gpmi_raw_layout(ImxGpmiNandState *s, uint8_t *page, bool write)
 +{
 +    uint32_t l0 = s->bch_flash_layout[0];
 +    uint32_t l1 = s->bch_flash_layout[1];
@@ -385,13 +449,16 @@ index 0000000..d14a9eb
 +        if (pos + size > IMX_GPMI_NAND_PAGE_SIZE) {
 +            break;
 +        }
-+        address_space_write(&address_space_memory, payload,
-+                            MEMTXATTRS_UNSPECIFIED, page + pos, size);
++        address_space_rw(&address_space_memory, payload,
++                         MEMTXATTRS_UNSPECIFIED, page + pos, size, !write);
 +        payload += size;
 +        pos += size + parity;
 +    }
-+    address_space_write(&address_space_memory, s->g_auxiliary,
-+                        MEMTXATTRS_UNSPECIFIED, page, meta);
++    address_space_rw(&address_space_memory, s->g_auxiliary,
++                     MEMTXATTRS_UNSPECIFIED, page, meta, !write);
++    if (write) {
++        return;
++    }
 +    address_space_write(&address_space_memory,
 +                        s->g_auxiliary + ROUND_UP(meta, 4),
 +                        MEMTXATTRS_UNSPECIFIED, status, chunks);
@@ -415,7 +482,7 @@ index 0000000..d14a9eb
 +
 +    chunk = extract32(s->bch_flash_layout[0], 0, 10) * 4;
 +    if (chunk && chunk < 512) {
-+        gpmi_raw_layout_read(s, page);
++        gpmi_raw_layout(s, page, false);
 +        s->bch_status0 = 0x00 << 8;
 +        return true;
 +    }
@@ -466,8 +533,17 @@ index 0000000..d14a9eb
 +static bool gpmi_page_write(ImxGpmiNandState *s)
 +{
 +    uint8_t page[IMX_GPMI_NAND_PAGE_SIZE];
-+    uint8_t aux0;
++    uint8_t aux0, raw;
 +    uint32_t mark, shift;
++    uint32_t chunk = extract32(s->bch_flash_layout[0], 0, 10) * 4;
++
++    if (chunk && chunk < 512) {
++        memset(page, 0xff, sizeof(page));
++        gpmi_raw_layout(s, page, true);
++        nand_program(s, 0, page, sizeof(page));
++        s->bch_status0 = 0x00 << 8;
++        return true;
++    }
 +
 +    if (address_space_read(&address_space_memory, s->g_payload,
 +                           MEMTXATTRS_UNSPECIFIED, page,
@@ -477,10 +553,15 @@ index 0000000..d14a9eb
 +        return false;
 +    }
 +    gpmi_mark_offset(s, &mark, &shift);
++    /* The payload's bits at the mark are the spare area's first byte. */
++    raw = (page[mark] >> shift) | (page[mark + 1] << (8 - shift));
 +    page[mark] = (page[mark] & ~(0xff << shift)) | (aux0 << shift);
 +    page[mark + 1] = (page[mark + 1] & (0xff << shift)) |
 +                     (aux0 >> (8 - shift));
 +    nand_program(s, 0, page, sizeof(page));
++    if (raw != 0xff) {
++        nand_program_spare(s, 0, &raw, 1);
++    }
 +    s->bch_status0 = 0x00 << 8;
 +    return true;
 +}
@@ -987,6 +1068,8 @@ index 0000000..d14a9eb
 +        if (blk_set_perm(s->blk, perm, BLK_PERM_ALL, errp) < 0) {
 +            return;
 +        }
++        s->has_spare = blk_getlength(s->blk) >=
++                       nand_spare_offset(IMX_GPMI_NAND_PAGES);
 +    }
 +
 +    nand_reset_chip(s);
@@ -1047,10 +1130,10 @@ index 092f70b..df7e141 100644
  system_ss.add(when: 'CONFIG_MAX78000_AES', if_true: files('max78000_aes.c'))
 diff --git a/include/hw/misc/imx_gpmi_nand.h b/include/hw/misc/imx_gpmi_nand.h
 new file mode 100644
-index 0000000..f9db855
+index 0000000..c08da2e
 --- /dev/null
 +++ b/include/hw/misc/imx_gpmi_nand.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,113 @@
 +/*
 + * i.MX6 GPMI NAND flash controller emulation (with APBH DMA and BCH ECC)
 + *
@@ -1058,7 +1141,9 @@ index 0000000..f9db855
 + * on: U-Boot 2014.04 `mxs_nand` + `apbh_dma`, and (for the later kernel
 + * boot) the 4.1.15 `gpmi-nand`/`mxs-dma` drivers. The NAND backend is a
 + * flat, de-ECC'd page image: page N is at offset N * 2048, with BCH parity
-+ * already stripped, so the model treats every transfer as error-free.
++ * already stripped, so the model treats every transfer as error-free. An
++ * image may hold the pages' 64-byte spare areas after the last page, which
++ * keep the bad block marks; without them every block's own mark reads good.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -1091,6 +1176,7 @@ index 0000000..f9db855
 +#define IMX_GPMI_NAND_PAGE_SIZE   2048
 +#define IMX_GPMI_NAND_OOB_SIZE    64
 +#define IMX_GPMI_NAND_BLOCK_PAGES 64
++#define IMX_GPMI_NAND_PAGES       (4096 * IMX_GPMI_NAND_BLOCK_PAGES)
 +#define IMX_GPMI_NAND_META_SIZE   10
 +
 +enum imx_gpmi_stream {
@@ -1111,6 +1197,7 @@ index 0000000..f9db855
 +    qemu_irq irq_bch;
 +    qemu_irq irq_apbh;
 +    BlockBackend *blk;
++    bool has_spare;             /* the image holds the spare areas */
 +
 +    /* APBH DMA */
 +    uint32_t apbh_ctrl0;
@@ -1149,11 +1236,13 @@ index 0000000..f9db855
 +    uint32_t col;
 +    uint32_t row;
 +    uint8_t status;
++    bool failed;                /* the program in progress */
 +    enum imx_gpmi_stream stream;
 +    unsigned stream_pos;
 +    uint8_t page_buf[IMX_GPMI_NAND_PAGE_SIZE + IMX_GPMI_NAND_OOB_SIZE];
 +    uint32_t page_len;
-+    uint8_t read_buf[IMX_GPMI_NAND_PAGE_SIZE]; /* page latched by READSTART */
++    /* page and spare area latched by READSTART */
++    uint8_t read_buf[IMX_GPMI_NAND_PAGE_SIZE + IMX_GPMI_NAND_OOB_SIZE];
 +    bool programming;
 +};
 +

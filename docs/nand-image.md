@@ -13,6 +13,19 @@ with the BCH parity and the spare area removed and the bad-block-marker swap
 undone. The GPMI/BCH model rebuilds the
 controller's view of the chip from it.
 
+The image may go on with the spare areas: 64 bytes for each page, in page
+order, 16 MiB in all. They keep the blocks' own bad marks (`00` in the
+first byte of a block's first spare area), which a chip's bad block table is
+made from. Without them every block's own mark reads good and a mark lasts
+only in the table. To add erased ones:
+
+```sh
+head -c 16777216 /dev/zero | LC_ALL=C tr '\0' '\377' >> nand-logical.bin
+```
+
+A write error of the image is a failed program or erase to the guest, so
+QEMU's `blkdebug` driver makes blocks that wear out.
+
 A raw chip read is not the same thing: its 2176-byte pages hold metadata,
 a pad byte, and four interleaved 512-byte data and BCH18 parity chunks
 (544 MiB in all). Cutting the last 128 bytes off each page does not give
